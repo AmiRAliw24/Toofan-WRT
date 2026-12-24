@@ -11,10 +11,11 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T = any>(method: string, path: string, body?: unknown): Promise<T> {
+export async function api<T = any>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch('/api' + path, {
     method,
     credentials: 'same-origin',
+    signal,
     headers: body !== undefined || method !== 'GET' ? { 'Content-Type': 'application/json' } : {},
     body: body !== undefined ? JSON.stringify(body) : method !== 'GET' ? '{}' : undefined,
   });
@@ -28,7 +29,7 @@ export async function api<T = any>(method: string, path: string, body?: unknown)
   return data as T;
 }
 
-export const get = <T = any>(p: string) => api<T>('GET', p);
+export const get = <T = any>(p: string, signal?: AbortSignal) => api<T>('GET', p, undefined, signal);
 export const post = <T = any>(p: string, b?: unknown) => api<T>('POST', p, b ?? {});
 export const del = <T = any>(p: string) => api<T>('DELETE', p);
 
@@ -61,37 +62,53 @@ export function usePoll<T>(path: string | null, intervalMs = 3000) {
     });
   }, [path]);
   const [error, setError] = useState<string | null>(null);
-  const timer = useRef<number>();
-  const alive = useRef(true);
+  // The path now on screen. An answer for another one (the user switched the
+  // time window or the device while it was on its way) must not replace it.
+  const now = useRef<string | null>(null);
+  const last = useRef(0);
+  const busy = useRef(false);
 
   const load = useCallback(async () => {
     if (!path) return;
     try {
       const d = await get<T>(path);
       cache.set(path, d);
-      if (alive.current) {
+      if (now.current === path) {
+        last.current = Date.now();
         setData(d);
         setError(null);
       }
     } catch (e: any) {
-      if (alive.current) setError(e.message);
+      if (now.current === path) setError(e?.message || 'error');
     }
   }, [path]);
 
   useEffect(() => {
-    alive.current = true;
+    now.current = path;
+    last.current = 0;
+    busy.current = false;
+    setError(null);
     // A new path (e.g. another time window): show its cached copy at once.
     if (path && cache.has(path)) setDataRaw(cache.get(path) as T);
-    load();
-    if (intervalMs > 0) {
-      const tick = () => {
-        if (!document.hidden) load();
-      };
-      timer.current = window.setInterval(tick, intervalMs);
-    }
+    // One timed request at a time: on a slow router they used to pile up,
+    // each making the next one slower.
+    const tick = () => {
+      if (document.hidden || busy.current) return;
+      busy.current = true;
+      load().finally(() => { if (now.current === path) busy.current = false; });
+    };
+    tick();
+    if (document.hidden) load(); // opened in a background tab
+    // Back on this tab: show today's numbers, not those from an hour ago.
+    const seen = () => {
+      if (!document.hidden && Date.now() - last.current > Math.max(intervalMs, 5000)) tick();
+    };
+    if (intervalMs > 0) document.addEventListener('visibilitychange', seen);
+    const t = intervalMs > 0 ? window.setInterval(tick, intervalMs) : 0;
     return () => {
-      alive.current = false;
-      clearInterval(timer.current);
+      now.current = null;
+      clearInterval(t);
+      document.removeEventListener('visibilitychange', seen);
     };
   }, [load, intervalMs]);
 
@@ -127,7 +144,7 @@ export interface ProxyEvent { at: number; kind: string; msg: string }
 
 export interface ProxyStatus {
   enabled: boolean;
-  mode: 'off' | 'connecting' | 'connected' | 'degraded' | 'fallback' | 'killswitch' | 'safe';
+  mode: 'off' | 'connecting' | 'connected' | 'degraded' | 'fallback' | 'killswitch' | 'safe' | 'waiting';
   activeId: string;
   server?: Server;
   latencyMs: number;
@@ -154,6 +171,7 @@ export interface ProxyConfig {
   killSwitch: boolean;
   blockIPv6: boolean;
   guestProxy: boolean;
+  allowQUIC?: boolean;
   autoBest: boolean;
   healthPaused?: boolean;
   healthInterval?: number; // seconds

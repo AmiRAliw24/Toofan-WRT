@@ -41,12 +41,12 @@ func FetchSubscription(u string) (string, error) {
 		b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		return string(b), err
 	}
-	body, err := try(&http.Transport{})
+	body, err := try(&http.Transport{DisableKeepAlives: true})
 	if err == nil {
 		return body, nil
 	}
 	sp, _ := url.Parse(fmt.Sprintf("socks5h://127.0.0.1:%d", SocksPort))
-	if body2, err2 := try(&http.Transport{Proxy: http.ProxyURL(sp)}); err2 == nil {
+	if body2, err2 := try(&http.Transport{Proxy: http.ProxyURL(sp), DisableKeepAlives: true}); err2 == nil {
 		return body2, nil
 	}
 	return "", err
@@ -65,7 +65,7 @@ func (m *Manager) UpdateSubscriptions(id string) error {
 		m.lastSubUpdate = time.Now()
 		m.mu.Unlock()
 	}
-	cfg := m.Store.Get().Proxy
+	cfg := m.Store.View().Proxy
 	var firstErr error
 	for _, sub := range cfg.Subscriptions {
 		if id != "" && sub.ID != id {

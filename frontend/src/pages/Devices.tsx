@@ -1,83 +1,12 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { ComponentChildren } from 'preact';
-import {
-  ArrowDown, ArrowUp, Ban, Cable, CalendarClock, Camera, Cpu, Gamepad2, Laptop, Monitor, Plus,
-  ShieldOff, SlidersHorizontal, Smartphone, Tablet, Trash2, Tv, Wifi, Zap, HelpCircle, Users, Globe, Info, Power,
-} from 'lucide-preact';
+import { CalendarClock, Plus, SlidersHorizontal, Smartphone, Trash2, Globe, Info, Power } from 'lucide-preact';
 import { del, get, post, usePoll, type Device, type Schedule, type SitesResp } from '../api';
 import { onRefresh } from '../app';
-import { L, ago, bytes, dateLocale, dayNames, duration, lang, num, rate, weekOrder } from '../i18n';
-import { Badge, Btn, Card, CardHead, Empty, Field, Modal, PageHead, Seg, Setting, Skeleton, Tabs, Toggle, confirmDialog, run } from '../ui';
-
-export const deviceTypes = () => [
-  { id: 'phone', label: L('گوشی', 'Phone'), icon: Smartphone },
-  { id: 'laptop', label: L('لپ‌تاپ', 'Laptop'), icon: Laptop },
-  { id: 'computer', label: L('کامپیوتر', 'Computer'), icon: Monitor },
-  { id: 'tablet', label: L('تبلت', 'Tablet'), icon: Tablet },
-  { id: 'tv', label: L('تلویزیون', 'TV'), icon: Tv },
-  { id: 'console', label: L('کنسول بازی', 'Console'), icon: Gamepad2 },
-  { id: 'camera', label: L('دوربین', 'Camera'), icon: Camera },
-  { id: 'iot', label: L('اینترنت اشیا', 'Smart device'), icon: Cpu },
-  { id: 'unknown', label: L('نامشخص', 'Unknown'), icon: HelpCircle },
-];
-
-function TypeIcon({ type, size = 20 }: { type: string; size?: number }) {
-  const t = deviceTypes().find((x) => x.id === type) || deviceTypes()[8];
-  const I = t.icon;
-  return <I size={size} />;
-}
-
-function linkLabel(d: Device) {
-  switch (d.link) {
-    case 'wifi5': return { icon: <Wifi size={13} />, text: L('وای‌فای ۵ گیگاهرتز', 'Wi-Fi 5 GHz') };
-    case 'wifi24': return { icon: <Wifi size={13} />, text: L('وای‌فای ۲٫۴ گیگاهرتز', 'Wi-Fi 2.4 GHz') };
-    case 'lan': return { icon: <Cable size={13} />, text: L('کابل شبکه', 'Ethernet') };
-    case 'guest': return { icon: <Users size={13} />, text: L('شبکهٔ مهمان', 'Guest') };
-    default: return { icon: <HelpCircle size={13} />, text: L('نامشخص', 'Unknown') };
-  }
-}
-
-function SpeedChip({ dir, bps }: { dir: 'down' | 'up'; bps: number }) {
-  const r = rate(bps);
-  return (
-    <span class={'speed-chip' + (bps < 50 ? ' idle' : '')}>
-      {dir === 'down' ? <ArrowDown size={12} /> : <ArrowUp size={12} />}
-      <span>{r.v} {r.u}</span>
-    </span>
-  );
-}
-
-export function DeviceRow({ d, compact, onEdit }: { d: Device; compact?: boolean; onEdit?: () => void }) {
-  const l = linkLabel(d);
-  return (
-    <div class={'list-item' + (onEdit ? ' clickable' : '')} onClick={onEdit}>
-      <div class="dev-icon">
-        <TypeIcon type={d.type} />
-        <span class={'dot' + (d.blocked ? ' bad' : d.online ? '' : ' off')} />
-      </div>
-      <div class="grow" style="min-width:0">
-        <div class="dev-name truncate">{d.name || d.hostname || d.mac}</div>
-        <div class="chips">
-          {d.ip && <span class="badge mono">{d.ip}</span>}
-          {!compact && <span class="badge">{l.icon}{l.text}</span>}
-          {d.blocked && <Badge tone="danger"><Ban size={12} />{L('مسدود', 'Blocked')}</Badge>}
-          {d.direct && <Badge tone="ok"><ShieldOff size={12} />{L('مستقیم (بدون فیلترشکن)', 'Direct (no proxy)')}</Badge>}
-          {d.priority && <Badge tone="violet"><Zap size={12} />{L('اولویت', 'Priority')}</Badge>}
-          {(d.downKbps > 0 || d.upKbps > 0) && <Badge tone="info"><SlidersHorizontal size={12} />{L('محدود', 'Limited')}</Badge>}
-          {!compact && d.randomMac && <Badge tone="warn" title={L('این دستگاه آدرس MAC تصادفی دارد؛ ممکن است بعد از مدتی با آدرس جدید ظاهر شود', 'Private (random) MAC: may reappear with a new address')}>{L('مک تصادفی', 'Random MAC')}</Badge>}
-          {!d.online && <span class="badge">{L('آفلاین · ', 'offline · ')}{ago(d.lastSeen)}</span>}
-        </div>
-      </div>
-      {d.online && (
-        <div class="speeds">
-          <SpeedChip dir="down" bps={d.downBps} />
-          <SpeedChip dir="up" bps={d.upBps} />
-        </div>
-      )}
-      {onEdit && <SlidersHorizontal size={18} class="faint hide-sm" />}
-    </div>
-  );
-}
+import { L, ago, bytes, dateLocale, dayNames, duration, lang, num, weekOrder } from '../i18n';
+import { Badge, Btn, Card, CardHead, Empty, Field, Modal, PageHead, Seg, Setting, Skeleton, Tabs, Toggle, confirmDialog, run, press } from '../ui';
+import { Dir } from '../icons';
+import { DeviceRow, TypeIcon, deviceTypes, linkLabel } from '../devicerow';
 
 const limitPresets = [0, 1000, 2000, 5000, 10000, 20000];
 
@@ -106,7 +35,7 @@ function UsageBars({ days }: { days: DayUsage[] }) {
     <div class="stack" style="gap:6px">
       <div class="row small" style="justify-content:space-between">
         <span class="muted">{hover === null ? L('امروز', 'Today') : fmtDay(sel.day)}</span>
-        <span class="ltr num"><b>↓ {bytes(sel.down)}</b> <span class="muted">· ↑ {bytes(sel.up)}</span></span>
+        <span class="ltr num"><b><Dir d="down" /> {bytes(sel.down)}</b> <span class="muted">· <Dir d="up" /> {bytes(sel.up)}</span></span>
       </div>
       <div class="usage-bars" role="img" aria-label={L('مصرف روزانهٔ ۳۰ روز اخیر', 'Daily usage, last 30 days')} onMouseLeave={() => setHover(null)}>
         {days.map((d, i) => (
@@ -130,9 +59,9 @@ function siteLetter(domain: string) {
 }
 
 function SitesList({ mac, compact }: { mac?: string; compact?: boolean }) {
-  const { data, reload } = usePoll<SitesResp>(mac ? `/sites?mac=${mac}` : '/sites', 5000);
+  const { data, error, reload } = usePoll<SitesResp>(mac ? `/sites?mac=${mac}` : '/sites', 5000);
   const [q, setQ] = useState('');
-  if (!data) return <Skeleton h={120} />;
+  if (!data) return <Skeleton h={120} error={error} retry={reload} />;
   if (!data.enabled) {
     return (
       <div class="stack" style="align-items:flex-start">
@@ -299,11 +228,11 @@ function DeviceModal({ d, onClose, onSaved }: { d: Device; onClose: () => void; 
             {wifi && d.signal ? kv(L('قدرت سیگنال', 'Signal'), <span><span class="mono">{d.signal} dBm</span> {sig && <Badge tone={sig.tone}>{sig.t}</Badge>}</span>) : null}
             {wifi && d.noise ? kv(L('نویز', 'Noise'), <span class="mono">{d.noise} dBm</span>) : null}
             {wifi && d.wifiGen ? kv(L('استاندارد', 'Standard'), `Wi-Fi ${num(d.wifiGen)} (802.11${{ 4: 'n', 5: 'ac', 6: 'ax' }[d.wifiGen] || ''})`) : null}
-            {wifi && (d.txMbps || d.rxMbps) ? kv(L('سرعت لینک وای‌فای', 'Wi-Fi link rate'), <span class="ltr num">↓ {num(Math.round(d.txMbps || 0))} · ↑ {num(Math.round(d.rxMbps || 0))} Mbps</span>) : null}
+            {wifi && (d.txMbps || d.rxMbps) ? kv(L('سرعت لینک وای‌فای', 'Wi-Fi link rate'), <span class="ltr num"><Dir d="down" /> {num(Math.round(d.txMbps || 0))} · <Dir d="up" /> {num(Math.round(d.rxMbps || 0))} Mbps</span>) : null}
             {d.online && (d.connectedSec || d.onlineSince) ? kv(L('مدت اتصال', 'Connected for'), duration(d.connectedSec || Date.now() / 1000 - (d.onlineSince || 0))) : null}
             {!d.online ? kv(L('آخرین بار دیده‌شده', 'Last seen'), ago(d.lastSeen)) : null}
             {info?.firstSeen ? kv(L('اولین بار دیده‌شده', 'First seen'), ago(info.firstSeen)) : null}
-            {kv(L('مصرف از روشن شدن پنل', 'Since panel start'), <span class="ltr">↓ {bytes(d.downTotal)} · ↑ {bytes(d.upTotal)}</span>)}
+            {kv(L('مصرف از روشن شدن پنل', 'Since panel start'), <span class="ltr"><Dir d="down" /> {bytes(d.downTotal)} · <Dir d="up" /> {bytes(d.upTotal)}</span>)}
           </div>
         </>
       )}
@@ -323,7 +252,7 @@ function SiteLogCard({ devices }: { devices: Device[] }) {
     <Card>
       <CardHead icon={<Globe size={20} />} tone="info" title={L('ثبت سایت‌های بازشده', 'Visited sites')}
         sub={L('سایت‌هایی که هر دستگاه باز می‌کند. فقط در حافظهٔ موقت روتر می‌ماند و با خاموش شدن روتر پاک می‌شود.', 'Sites each device opens. Kept in the router’s RAM only and erased on reboot.')}
-        action={data && <Toggle on={data.enabled} onChange={async (v) => { await run(() => post('/sites', { enabled: v }), L('ذخیره شد', 'Saved')); reload(); }} />} />
+        action={data && <Toggle label={L('ثبت سایت‌های بازشده', 'Visited sites')} on={data.enabled} onChange={async (v) => { await run(() => post('/sites', { enabled: v }), L('ذخیره شد', 'Saved')); reload(); }} />} />
       {data?.enabled && (
         <div class="card-body stack">
           {named.length > 0 && (
@@ -397,7 +326,7 @@ function ScheduleModal({ devices, s, onClose, onSaved }: { devices: Device[]; s?
 type Filter = 'all' | 'online' | 'offline' | 'blocked';
 
 export function Devices() {
-  const { data, reload } = usePoll<Device[]>('/devices', 3000);
+  const { data, error, reload } = usePoll<Device[]>('/devices', 3000);
   const sch = usePoll<Schedule[]>('/schedules', 0);
   const [filter, setFilter] = useState<Filter>('all');
   const [q, setQ] = useState('');
@@ -421,7 +350,7 @@ export function Devices() {
 
   return (
     <div class="stack">
-      <PageHead title={L('دستگاه‌ها', 'Devices')} sub={L('هر چیزی که به یک دستگاه مربوط است: نام، سرعت، زمان، مسدودسازی', 'Everything about each device: name, speed, schedule, blocking')}
+      <PageHead art="devices" title={L('دستگاه‌ها', 'Devices')} sub={L('هر چیزی که به یک دستگاه مربوط است: نام، سرعت، زمان، مسدودسازی', 'Everything about each device: name, speed, schedule, blocking')}
         action={<Seg value={filter} onChange={setFilter} items={[
           { id: 'all', label: L('همه', 'All') },
           { id: 'online', label: L('متصل', 'Online') },
@@ -431,8 +360,8 @@ export function Devices() {
       <Card>
         <CardHead icon={<Smartphone size={20} />} title={L('دستگاه‌های شبکه', 'Network devices')}
           sub={data ? L(`${num(online)} متصل از ${num(data.length)} دستگاه`, `${online} online of ${data.length}`) : undefined}
-          action={<input class="input hide-sm" style="width:220px;height:40px" placeholder={L('جستجوی نام یا IP…', 'Search name or IP…')} value={q} onInput={(e) => setQ((e.target as HTMLInputElement).value)} />} />
-        {!data && <div class="card-body"><Skeleton h={200} /></div>}
+          action={<input type="search" class="input dev-search" placeholder={L('جستجوی نام یا IP…', 'Search name or IP…')} aria-label={L('جستجوی دستگاه', 'Search devices')} value={q} onInput={(e) => setQ((e.target as HTMLInputElement).value)} />} />
+        {!data && <div class="card-body"><Skeleton h={200} error={error} retry={reload} /></div>}
         {data && list.length === 0 && <Empty icon={<Smartphone size={34} />} text={L('دستگاهی پیدا نشد', 'No devices')} />}
         {list.map((d) => <DeviceRow key={d.mac} d={d} onEdit={() => setEdit(d)} />)}
       </Card>
@@ -446,8 +375,8 @@ export function Devices() {
         {sch.data && sch.data.length === 0 && <Empty icon={<CalendarClock size={34} />} text={L('هنوز زمان‌بندی‌ای تعریف نشده است', 'No schedules yet')} />}
         {(sch.data || []).map((s) => (
           <div class="list-item">
-            <Toggle on={s.enabled} onChange={async (v) => { await run(() => post('/schedules', { ...s, enabled: v })); sch.reload(); }} />
-            <div class="grow clickable" style="cursor:pointer;min-width:0" onClick={() => setSchedEdit(s)}>
+            <Toggle label={L('فعال بودن این زمان‌بندی', 'Schedule enabled')} on={s.enabled} onChange={async (v) => { await run(() => post('/schedules', { ...s, enabled: v })); sch.reload(); }} />
+            <div class="grow clickable" style="cursor:pointer;min-width:0" {...press(() => setSchedEdit(s))}>
               <div class="row" style="gap:8px"><b class="ltr">{s.from} – {s.to}</b>
                 <span class="small muted">{weekOrder().filter((d) => s.days.includes(d)).map((d) => dayNames()[d]).join(L('، ', ', '))}</span></div>
               <div class="tiny faint truncate">{s.macs.map(nameOf).join(L('، ', ', '))}</div>

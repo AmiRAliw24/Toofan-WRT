@@ -58,7 +58,13 @@ type Sampler struct {
 	prevIdle, prevTotal uint64
 	prevRx, prevTx      uint64
 	prevAt              time.Time
+	// The uplink's netifd status (a ubus call, i.e. a new process) is read
+	// every wanEvery; its byte counters every tick.
+	wanSt WAN
+	wanAt time.Time
 }
+
+const wanEvery = 6 * time.Second
 
 func NewSampler() *Sampler {
 	s := &Sampler{}
@@ -95,8 +101,19 @@ func (s *Sampler) tick() {
 		return
 	}
 	idle, total := readCPU()
-	w := readWAN()
 	now := time.Now()
+	if now.Sub(s.wanAt) >= wanEvery || !s.wanSt.Up {
+		s.wanSt, s.wanAt = readWAN(), now
+	}
+	w := s.wanSt
+	if w.Device != "" {
+		var err error
+		if w.RxTotal, w.TxTotal, err = counters(w.Device); err != nil {
+			// The device went away (PPPoE redial, Wi-Fi uplink switch).
+			s.wanSt, s.wanAt = readWAN(), now
+			w = s.wanSt
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.prevTotal > 0 && total > s.prevTotal {
@@ -200,10 +217,19 @@ func readWAN() WAN {
 		}
 	}
 	if w.Device != "" {
-		w.RxTotal = readUint("/sys/class/net/" + w.Device + "/statistics/rx_bytes")
-		w.TxTotal = readUint("/sys/class/net/" + w.Device + "/statistics/tx_bytes")
+		w.RxTotal, w.TxTotal, _ = counters(w.Device)
 	}
 	return w
+}
+
+func counters(dev string) (rx, tx uint64, err error) {
+	b, err := os.ReadFile("/sys/class/net/" + dev + "/statistics/rx_bytes")
+	if err != nil {
+		return 0, 0, err
+	}
+	rx, _ = strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	tx = readUint("/sys/class/net/" + dev + "/statistics/tx_bytes")
+	return rx, tx, nil
 }
 
 func readUint(path string) uint64 {
@@ -283,13 +309,30 @@ func fillDynamic(st *Stats) {
 	if st.DiskTotalKB == 0 {
 		st.DiskTotalKB, st.DiskFreeKB = diskUsage("/")
 	}
-	st.Temps = readTemps()
+	st.Temps = cachedTemps()
 	st.TempC, st.TempSensor = pickTemp(st.Temps)
 }
 
 type Temp struct {
 	Name string  `json:"name"`
 	C    float64 `json:"c"`
+}
+
+var (
+	tempMu sync.Mutex
+	tempAt time.Time
+	temps  []Temp
+)
+
+// cachedTemps reads the sensors at most every 10 s. Each ath10k reading is
+// a request to the radio's firmware, and the live view asks every 2 s.
+func cachedTemps() []Temp {
+	tempMu.Lock()
+	defer tempMu.Unlock()
+	if tempAt.IsZero() || time.Since(tempAt) > 10*time.Second {
+		temps, tempAt = readTemps(), time.Now()
+	}
+	return temps
 }
 
 // readTemps collects every temperature sensor: thermal zones (SoC/CPU, when
@@ -364,43 +407,6 @@ func readStr(path string) string {
 	return string(b)
 }
 
-var (
-	tzMu      sync.Mutex
-	tzOffset  int
-	tzChecked time.Time
-)
-
 // TZOffsetMinutes is the router's offset from UTC as OpenWrt applies it
-// (/etc/TZ, which Go's time.Local does not read), refreshed every minute.
-func TZOffsetMinutes() int {
-	if env.Mock {
-		return 210 // Asia/Tehran
-	}
-	tzMu.Lock()
-	defer tzMu.Unlock()
-	if time.Since(tzChecked) < time.Minute {
-		return tzOffset
-	}
-	tzChecked = time.Now()
-	if out, err := env.Run(3*time.Second, "date", "+%z"); err == nil {
-		tzOffset = parseTZ(strings.TrimSpace(out))
-	}
-	return tzOffset
-}
-
-// parseTZ turns "+0330" / "-0500" into minutes.
-func parseTZ(z string) int {
-	if len(z) != 5 || (z[0] != '+' && z[0] != '-') {
-		return 0
-	}
-	h, err1 := strconv.Atoi(z[1:3])
-	m, err2 := strconv.Atoi(z[3:5])
-	if err1 != nil || err2 != nil {
-		return 0
-	}
-	v := h*60 + m
-	if z[0] == '-' {
-		v = -v
-	}
-	return v
-}
+// (/etc/TZ, which Go's time.Local does not read); see env.TZOffsetMinutes.
+func TZOffsetMinutes() int { return env.TZOffsetMinutes() }

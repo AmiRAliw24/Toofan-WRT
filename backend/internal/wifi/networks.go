@@ -399,7 +399,12 @@ type RadioSettings struct {
 
 var htModes = map[string]bool{"HT20": true, "HT40": true, "VHT20": true, "VHT40": true, "VHT80": true, "VHT160": true, "HE20": true, "HE40": true, "HE80": true}
 
+var radioRe = regexp.MustCompile(`^[A-Za-z0-9_]{1,32}$`)
+
 func SetRadio(r RadioSettings) error {
+	if !radioRe.MatchString(r.Radio) {
+		return errNoRadio
+	}
 	if r.HTMode != "" && !htModes[r.HTMode] {
 		return errors.New("invalid channel width")
 	}

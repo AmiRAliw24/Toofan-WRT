@@ -199,7 +199,7 @@ function BandForm({ b, onSaved, net, routing, onRoute }: { b: Band; onSaved: () 
   const [f, setF] = useState(b);
   const [busy, setBusy] = useState(false);
   const [qr, setQr] = useState(false);
-  useEffect(() => setF(b), [b.band, b.ssid, b.key, b.channel, b.enabled, b.encryption]);
+  useEffect(() => setF(b), [b.band, b.ssid, b.key, b.channel, b.enabled, b.encryption, b.htmode, b.txpower, b.hidden]);
   const up = (p: Partial<Band>) => setF({ ...f, ...p });
   const invalid = !f.ssid || (f.encryption !== 'none' && f.key.length < 8);
   const save = async () => {
@@ -264,6 +264,7 @@ function GuestForm({ g, onSaved }: { g: Guest; onSaved: () => void }) {
   const [f, setF] = useState({ ...g, encryption: g.encryption || 'psk2', ssid: g.ssid || 'Guest' });
   const [busy, setBusy] = useState(false);
   const [qr, setQr] = useState(false);
+  useEffect(() => setF({ ...g, encryption: g.encryption || 'psk2', ssid: g.ssid || 'Guest' }), [g.enabled, g.ssid, g.key, g.encryption, g.exists]);
   const up = (p: Partial<Guest>) => setF({ ...f, ...p });
   const invalid = f.enabled && (!f.ssid || (f.encryption !== 'none' && f.key.length < 8));
   return (
@@ -292,7 +293,7 @@ function GuestForm({ g, onSaved }: { g: Guest; onSaved: () => void }) {
       <div class="card-foot">
         <Btn kind="primary" busy={busy} disabled={invalid} onClick={async () => {
           setBusy(true);
-          const ok = await run(() => post('/wifi/guest', f), L('ذخیره شد', 'Saved'));
+          const ok = await run(() => post('/wifi/guest', f), L('ذخیره شد', 'Saved'), wifiErr);
           setBusy(false);
           if (ok) onSaved();
         }}><Save size={17} />{L('ذخیره', 'Save')}</Btn>
@@ -308,7 +309,7 @@ function ScanBand({ band }: { band: '2g' | '5g' }) {
   const [busy, setBusy] = useState<'' | 'scan' | 'apply'>('');
   const scan = async (apply: boolean) => {
     setBusy(apply ? 'apply' : 'scan');
-    const r = await run(() => post<ScanResult>('/wifi/scan', { band, apply }));
+    const r = await run(() => post<ScanResult>('/wifi/scan', { band, apply }), undefined, wifiErr);
     if (r) {
       setRes(r);
       if (apply) toast(r.changed ? L(`کانال به ${digits(r.best)} تغییر کرد`, `Channel changed to ${r.best}`) : L('کانال فعلی همین حالا مناسب است', 'The current channel is already fine'));
@@ -320,7 +321,7 @@ function ScanBand({ band }: { band: '2g' | '5g' }) {
     <div class="stack" style="gap:10px">
       <div class="row between wrap">
         <b>{band === '5g' ? L('۵ گیگاهرتز', '5 GHz') : L('۲٫۴ گیگاهرتز', '2.4 GHz')}</b>
-        <div class="row" style="gap:6px">
+        <div class="row wrap" style="gap:6px">
           <Btn sm busy={busy === 'scan'} onClick={() => scan(false)}><Radar size={15} />{L('بررسی هوا', 'Survey')}</Btn>
           <Btn sm kind="primary" busy={busy === 'apply'} disabled={!res} onClick={() => scan(true)}><Sparkles size={15} />{L('انتخاب بهترین', 'Use best')}</Btn>
         </div>
@@ -375,7 +376,7 @@ function NetModal({ n, routing, bands, onClose, onSaved }: { n?: Net; routing: b
         <Btn kind="primary" busy={busy} disabled={invalid} onClick={async () => {
           setBusy(true);
           const macList = macText.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
-          const ok = await run(() => post('/wifi/networks', { ...f, macList }), L('ذخیره شد؛ وای‌فای چند ثانیه قطع و وصل می‌شود', 'Saved; Wi-Fi restarts for a few seconds'));
+          const ok = await run(() => post('/wifi/networks', { ...f, macList }), L('ذخیره شد؛ وای‌فای چند ثانیه قطع و وصل می‌شود', 'Saved; Wi-Fi restarts for a few seconds'), wifiErr);
           setBusy(false);
           if (ok) { onSaved(); onClose(); }
         }}>{L('ذخیره', 'Save')}</Btn></>}>
@@ -462,10 +463,10 @@ function Networks({ d, reload }: { d: NetsResp; reload: () => void }) {
         action={<Btn sm kind="primary" onClick={() => setEdit('new')}><Plus size={15} />{L('شبکهٔ جدید', 'New network')}</Btn>} />
       {d.networks.length === 0 && <div class="card-body muted">{L('هیچ شبکه‌ای تعریف نشده است.', 'No networks defined.')}</div>}
       {d.networks.map((n) => (
-        <div class="list-item">
+        <div class="list-item row-split" key={n.section}>
           <div class="dev-icon"><Wifi size={20} /><span class={'dot' + (n.enabled ? '' : ' off')} /></div>
           <div class="grow" style="min-width:0">
-            <div class="dev-name truncate"><bdi>{n.ssid}</bdi></div>
+            <div class="dev-name truncate" dir="auto">{n.ssid}</div>
             <div class="chips">
               <span class="badge">{band(n.band)}</span>
               {n.primary && <span class="badge info">{L('اصلی', 'Main')}</span>}
@@ -483,7 +484,7 @@ function Networks({ d, reload }: { d: NetsResp; reload: () => void }) {
           {!n.primary && (
             <Btn sm icon kind="ghost" aria-label={L('حذف', 'Delete')} onClick={async () => {
               if (await confirmDialog(L(`شبکهٔ «${n.ssid}» حذف شود؟`, `Delete “${n.ssid}”?`), true)) {
-                await run(() => del(`/wifi/networks/${n.section}`), L('حذف شد', 'Deleted'));
+                await run(() => del(`/wifi/networks/${n.section}`), L('حذف شد', 'Deleted'), wifiErr);
                 reload();
               }
             }}><Trash2 size={16} /></Btn>
@@ -499,7 +500,7 @@ function Networks({ d, reload }: { d: NetsResp; reload: () => void }) {
 type Tab = '2g' | '5g' | 'nets' | 'guest' | 'adv';
 
 export function WifiPage() {
-  const { data, reload } = usePoll<WifiState>('/wifi', 0);
+  const { data, error, reload } = usePoll<WifiState>('/wifi', 0);
   const nets = usePoll<NetsResp>('/wifi/networks', 0);
   const [tab, setTab] = useState<Tab>('2g');
   lang.value;
@@ -512,7 +513,7 @@ export function WifiPage() {
   const band = (data?.bands || []).find((b) => b.band === tab);
   return (
     <div class="stack">
-      <PageHead title={L('وای‌فای', 'Wi-Fi')} sub={L('نام، رمز و تنظیمات شبکه‌های بی‌سیم خانه', 'Names, passwords and settings of your wireless networks')} />
+      <PageHead art="wifi" title={L('وای‌فای', 'Wi-Fi')} sub={L('نام، رمز و تنظیمات شبکه‌های بی‌سیم خانه', 'Names, passwords and settings of your wireless networks')} />
       <Tabs value={tab} onChange={setTab} items={[
         { id: '2g', label: L('۲٫۴ گیگاهرتز', '2.4 GHz'), icon: <Wifi size={17} /> },
         { id: '5g', label: L('۵ گیگاهرتز', '5 GHz'), icon: <Wifi size={17} /> },
@@ -520,11 +521,11 @@ export function WifiPage() {
         { id: 'guest', label: L('مهمان', 'Guest'), icon: <UserPlus size={17} /> },
         { id: 'adv', label: L('پیشرفته', 'Advanced'), icon: <SlidersHorizontal size={17} /> },
       ]} />
-      {!data && <Skeleton h={400} />}
+      {!data && tab !== 'nets' && <Card><Skeleton h={400} error={error} retry={reload} /></Card>}
       {data && (tab === '2g' || tab === '5g') && band && <BandForm key={band.band} b={band} onSaved={() => { reload(); nets.reload(); }}
         net={netOf(band.section)} routing={!!nets.data?.routingSupported} onRoute={(v) => setRoute(band.section, v)} />}
       {data && (tab === '2g' || tab === '5g') && !band && <Card pad>{L('این باند روی دستگاه پیدا نشد', 'This band was not found on the device')}</Card>}
-      {tab === 'nets' && (nets.data ? <Networks d={nets.data} reload={() => { nets.reload(); reload(); }} /> : <Skeleton h={300} />)}
+      {tab === 'nets' && (nets.data ? <Networks d={nets.data} reload={() => { nets.reload(); reload(); }} /> : <Card><Skeleton h={300} error={nets.error} retry={nets.reload} /></Card>)}
       {data && tab === 'guest' && <GuestForm g={data.guest} onSaved={reload} />}
       {data && tab === 'adv' && <Advanced smart={data.smartWifi} reload={reload} bands={data.bands || []} />}
     </div>

@@ -3,8 +3,12 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net"
+	"net/netip"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -102,13 +106,18 @@ func (c *Core) Diagnose() DiagReport {
 		}
 		return w.Proto + " " + w.IP, nil
 	})
+	gwMs := -1
 	step("gateway", w.Gateway == "", func() (string, error) {
-		_, err := env.Run(6*time.Second, "ping", "-c", "2", "-W", "2", w.Gateway)
+		out, err := env.Run(6*time.Second, "ping", "-c", "2", "-W", "2", w.Gateway)
 		if err != nil {
 			return "", errString("modem does not answer ping")
 		}
+		gwMs = pingMs(out)
 		return w.Gateway, nil
 	})
+	if n := len(rep.Steps); gwMs >= 0 && n > 0 && rep.Steps[n-1].ID == "gateway" {
+		rep.Steps[n-1].Ms = gwMs // two pings are a second apart: the step's own time says nothing
+	}
 	isp := c.ispDNS()
 	step("isp-dns", len(isp) == 0, func() (string, error) {
 		_, err := resolveVia(net.JoinHostPort(isp[0], "53"), "www.aparat.com")
@@ -133,7 +142,7 @@ func (c *Core) Diagnose() DiagReport {
 		rep.RootCause, failed = "", false
 	}
 
-	cfg := c.Store.Get()
+	cfg := c.Store.View()
 	mode := c.Proxy.Mode()
 	off := !cfg.Proxy.Enabled
 	step("engine", off, func() (string, error) {
@@ -199,13 +208,56 @@ func (c *Core) Diagnose() DiagReport {
 	return rep
 }
 
+// pingMs reads the best round trip from ping's output ("time=0.512 ms"),
+// in whole milliseconds, at least 1; -1 when there is none.
+func pingMs(out string) int {
+	best := -1
+	for _, f := range strings.Fields(out) {
+		v, ok := strings.CutPrefix(f, "time=")
+		if !ok {
+			continue
+		}
+		if ms, err := strconv.ParseFloat(v, 64); err == nil {
+			if n := max(1, int(math.Round(ms))); best < 0 || n < best {
+				best = n
+			}
+		}
+	}
+	return best
+}
+
+var (
+	prefMu   sync.Mutex
+	prefFrom []string
+	prefs    []netip.Prefix
+)
+
+// prefixes parses a CIDR list once: the Iranian list has thousands of
+// entries and was parsed again for every address looked up.
+func prefixes(cidrs []string) []netip.Prefix {
+	prefMu.Lock()
+	defer prefMu.Unlock()
+	if len(cidrs) > 0 && len(prefFrom) == len(cidrs) && &prefFrom[0] == &cidrs[0] {
+		return prefs
+	}
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, c := range cidrs {
+		if p, err := netip.ParsePrefix(c); err == nil {
+			out = append(out, p.Masked())
+		}
+	}
+	prefFrom, prefs = cidrs, out
+	return out
+}
+
 func inCIDRs(ip string, cidrs []string) bool {
-	a := net.ParseIP(ip)
-	if a == nil {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
 		return false
 	}
-	for _, c := range cidrs {
-		if _, n, err := net.ParseCIDR(c); err == nil && n.Contains(a) {
+	a = a.Unmap()
+	for _, p := range prefixes(cidrs) {
+		if p.Contains(a) {
 			return true
 		}
 	}
@@ -233,11 +285,15 @@ type Incidents struct {
 	mu   sync.Mutex
 	list []Incident
 	open map[string]int // kind -> index of open incident
-	path string
+	// opened holds when each open incident began on the monotonic clock.
+	// At boot the router's clock starts from an old file time and jumps
+	// hours ahead once NTP syncs: an outage of seconds then read as hours.
+	opened map[string]time.Time
+	path   string
 }
 
 func NewIncidents(path string) *Incidents {
-	in := &Incidents{path: path, open: map[string]int{}}
+	in := &Incidents{path: path, open: map[string]int{}, opened: map[string]time.Time{}}
 	if env.Mock {
 		now := time.Now().Unix()
 		in.list = []Incident{
@@ -268,9 +324,16 @@ func (in *Incidents) Observe(kind string, ok bool) {
 	case !ok && !isOpen:
 		in.list = append(in.list, Incident{Kind: kind, Start: now})
 		in.open[kind] = len(in.list) - 1
+		in.opened[kind] = time.Now()
 	case ok && isOpen:
 		in.list[idx].End = now
+		if t, ok := in.opened[kind]; ok {
+			if d := int64(time.Since(t).Seconds()); d >= 0 && now-d != in.list[idx].Start {
+				in.list[idx].Start = now - d // the clock moved meanwhile
+			}
+		}
 		delete(in.open, kind)
+		delete(in.opened, kind)
 		in.saveLocked()
 	}
 }

@@ -6,6 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
+
+	"toofanwrt/internal/env"
 )
 
 type Server struct {
@@ -70,8 +73,13 @@ type Proxy struct {
 	KillSwitch    bool           `json:"killSwitch"`
 	BlockIPv6     bool           `json:"blockIPv6"`
 	GuestProxy    bool           `json:"guestProxy"`
-	AutoBest      bool           `json:"autoBest"`
-	SubAutoUpdate bool           `json:"subAutoUpdate"`
+	// AllowQUIC sends QUIC (UDP 443) into the tunnel. Off (default): it is
+	// refused at once so apps fall back to TCP. QUIC over a proxy costs the
+	// router's CPU most (Xray decrypts every Initial to sniff it) and many
+	// servers carry UDP badly, so pages stall before the fallback.
+	AllowQUIC     bool `json:"allowQUIC"`
+	AutoBest      bool `json:"autoBest"`
+	SubAutoUpdate bool `json:"subAutoUpdate"`
 	// Periodic tunnel health check (watchdog). Off = no periodic probes, so
 	// no automatic failover; a crashed engine is still restarted.
 	HealthPaused   bool            `json:"healthPaused"`
@@ -191,14 +199,28 @@ type Store struct {
 	mu   sync.RWMutex
 	cfg  *Config
 	subs []func()
+	// dirty: an UpdateQuiet change is only in memory; flush is its timer.
+	dirty bool
+	flush *time.Timer
 }
+
+// quietDelay batches bookkeeping writes (test results, latencies). /etc is
+// flash on a router: rewriting the whole config after every health check and
+// every server result wore it and kept the flash filesystem's compressor
+// busy, which showed as high CPU while the tunnel was on.
+const quietDelay = 5 * time.Minute
 
 func Open(path string) (*Store, error) {
 	s := &Store{path: path, cfg: Default()}
 	b, err := os.ReadFile(path)
 	if err == nil {
 		if err := json.Unmarshal(b, s.cfg); err != nil {
-			return nil, err
+			// A damaged file (power cut while writing) must not keep the
+			// panel from starting: that left the router with no way to
+			// repair it. The file is kept aside and defaults are used.
+			env.Logf("config %s is damaged (%v): kept as %s.broken, starting with defaults", path, err, path)
+			os.Rename(path, path+".broken")
+			s.cfg = Default()
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
@@ -214,6 +236,17 @@ func (s *Store) Get() *Config {
 	return clone(s.cfg)
 }
 
+// View returns the current config without copying it. The value is a
+// snapshot that is never changed afterwards (Update and UpdateQuiet always
+// install a fresh copy), so it is safe to read from any goroutine, but the
+// caller must NOT modify it. Use it on hot paths: Get's deep copy (a JSON
+// round trip of every server) was the panel's biggest CPU cost.
+func (s *Store) View() *Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
+}
+
 // Update applies fn to the config, saves it, and notifies listeners.
 func (s *Store) Update(fn func(c *Config) error) error {
 	s.mu.Lock()
@@ -222,11 +255,13 @@ func (s *Store) Update(fn func(c *Config) error) error {
 		s.mu.Unlock()
 		return err
 	}
+	normalize(next) // an edit (or an imported backup) may have left nil lists
 	if err := s.save(next); err != nil {
 		s.mu.Unlock()
 		return err
 	}
 	s.cfg = next
+	s.dirty = false // the quiet changes were saved with this one
 	subs := append([]func(){}, s.subs...)
 	s.mu.Unlock()
 	for _, f := range subs {
@@ -236,13 +271,31 @@ func (s *Store) Update(fn func(c *Config) error) error {
 }
 
 // UpdateQuiet saves without notifying listeners (for bookkeeping like test results).
+// The change is live at once; it reaches the disk within quietDelay (or
+// with the next Update / Flush).
 func (s *Store) UpdateQuiet(fn func(c *Config)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := clone(s.cfg)
 	fn(next)
-	if s.save(next) == nil {
-		s.cfg = next
+	s.cfg = next
+	if s.dirty {
+		return // a flush is already scheduled; never push it back
+	}
+	s.dirty = true
+	if s.flush == nil {
+		s.flush = time.AfterFunc(quietDelay, s.Flush)
+	} else {
+		s.flush.Reset(quietDelay)
+	}
+}
+
+// Flush writes pending quiet changes (called on shutdown too).
+func (s *Store) Flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dirty && s.save(s.cfg) == nil {
+		s.dirty = false
 	}
 }
 
@@ -261,7 +314,20 @@ func (s *Store) save(c *Config) error {
 		return err
 	}
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		// On the flash before the rename, or a power cut can leave the new
+		// name on an empty file.
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
 		return err
 	}
 	return os.Rename(tmp, s.path)

@@ -70,7 +70,7 @@ func (c *Core) Fix(id string) (FixResult, error) {
 	case "wan", "gateway", "isp-dns", "domestic":
 		err = c.restartWAN()
 	case "engine":
-		cfg := c.Store.Get()
+		cfg := c.Store.View()
 		if len(cfg.Proxy.Subscriptions) > 0 {
 			c.Proxy.UpdateSubscriptions("")
 		}

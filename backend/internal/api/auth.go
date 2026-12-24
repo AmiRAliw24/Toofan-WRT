@@ -2,11 +2,13 @@ package api
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -18,7 +20,8 @@ const cookieName = "separ_session"
 
 type sessions struct {
 	mu       sync.Mutex
-	tokens   map[string]time.Time
+	tokens   map[string]time.Time   // by tokenKey, never the cookie itself
+	file     string                 // "" = memory only
 	failures map[string][]time.Time // per client IP
 }
 
@@ -26,12 +29,63 @@ func newSessions() *sessions {
 	return &sessions{tokens: map[string]time.Time{}, failures: map[string][]time.Time{}}
 }
 
+// openSessions keeps the sessions in a file, so updating the panel (which
+// restarts it) doesn't log everybody out. The file lives in RAM, readable
+// by root only, and holds hashes: neither a reboot nor a leaked copy
+// leaves a usable session behind.
+func openSessions(file string) *sessions {
+	s := newSessions()
+	s.file = file
+	if b, err := os.ReadFile(file); err == nil {
+		json.Unmarshal(b, &s.tokens)
+	}
+	now := time.Now()
+	for k, exp := range s.tokens {
+		if now.After(exp) {
+			delete(s.tokens, k)
+		}
+	}
+	if s.tokens == nil {
+		s.tokens = map[string]time.Time{}
+	}
+	return s
+}
+
+func tokenKey(tok string) string {
+	h := sha256.Sum256([]byte(tok))
+	return hex.EncodeToString(h[:])
+}
+
+// save writes the sessions out; the caller holds the lock.
+func (s *sessions) save() {
+	if s.file == "" {
+		return
+	}
+	b, _ := json.Marshal(s.tokens)
+	os.MkdirAll(filepath.Dir(s.file), 0o700)
+	tmp := s.file + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil || os.Rename(tmp, s.file) != nil {
+		// A stale file could bring a revoked session back.
+		os.Remove(tmp)
+		os.Remove(s.file)
+	}
+}
+
 func (s *sessions) create() string {
 	b := make([]byte, 24)
 	rand.Read(b)
 	tok := hex.EncodeToString(b)
+	now := time.Now()
 	s.mu.Lock()
-	s.tokens[tok] = time.Now().Add(14 * 24 * time.Hour)
+	// Sessions that were never used again expire here; otherwise every
+	// login would stay in memory until the panel restarts.
+	for t, exp := range s.tokens {
+		if now.After(exp) {
+			delete(s.tokens, t)
+		}
+	}
+	s.tokens[tokenKey(tok)] = now.Add(14 * 24 * time.Hour)
+	s.save()
 	s.mu.Unlock()
 	return tok
 }
@@ -39,12 +93,13 @@ func (s *sessions) create() string {
 func (s *sessions) valid(tok string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	exp, ok := s.tokens[tok]
+	k := tokenKey(tok)
+	exp, ok := s.tokens[k]
 	if !ok {
 		return false
 	}
 	if time.Now().After(exp) {
-		delete(s.tokens, tok)
+		delete(s.tokens, k)
 		return false
 	}
 	return true
@@ -52,8 +107,22 @@ func (s *sessions) valid(tok string) bool {
 
 func (s *sessions) revoke(tok string) {
 	s.mu.Lock()
-	delete(s.tokens, tok)
+	delete(s.tokens, tokenKey(tok))
+	s.save()
 	s.mu.Unlock()
+}
+
+// revokeOthers ends every session except keep.
+func (s *sessions) revokeOthers(keep string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := tokenKey(keep)
+	for t := range s.tokens {
+		if t != k {
+			delete(s.tokens, t)
+		}
+	}
+	s.save()
 }
 
 // throttled limits password guessing: 5 failures per 5 minutes per IP.
@@ -66,7 +135,11 @@ func (s *sessions) throttled(ip string) bool {
 			keep = append(keep, t)
 		}
 	}
-	s.failures[ip] = keep
+	if len(keep) == 0 {
+		delete(s.failures, ip) // don't keep an entry for every address ever seen
+	} else {
+		s.failures[ip] = keep
+	}
 	return len(keep) >= 5
 }
 
@@ -191,6 +264,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			writeErr(w, http.StatusUnauthorized, "login required")
 			return
 		}
+		env.MarkWatched()
 		// Uploads send raw bytes; a custom header can't be added cross-site
 		// without a CORS preflight, so it is as safe as the JSON rule.
 		upload := r.Header.Get("X-ToofanWrt-Upload") == "1"

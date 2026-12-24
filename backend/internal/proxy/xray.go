@@ -59,7 +59,17 @@ type BuildOpts struct {
 	// AllHosts are the hostnames of every configured server; they are always
 	// resolved outside the tunnel, so switching servers never changes DNS.
 	AllHosts []string
+	// NoQUIC: the firewall refuses QUIC before it reaches Xray, so QUIC
+	// sniffing (decrypting every Initial packet) is left out.
+	NoQUIC bool
+	// Mux lets connections share tunnel connections, see mux.go.
+	Mux bool
 }
+
+// maxIranResolvers caps how many resolvers get the Iranian domain list. Xray
+// builds a separate matcher (57k+ names for geosite:ir) per DNS server, which
+// on a router CPU added seconds to every start and megabytes of memory.
+const maxIranResolvers = 2
 
 var privateCIDRs = []string{
 	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
@@ -98,6 +108,9 @@ func BuildConfig(o BuildOpts) (cfgJSON []byte, baseFP string, err error) {
 	if err != nil {
 		return nil, "", err
 	}
+	if o.Mux {
+		addMux(ob)
+	}
 
 	isp := ispResolvers(o.ISPDNS)
 	hostDoms := []string{}
@@ -128,19 +141,30 @@ func BuildConfig(o BuildOpts) (cfgJSON []byte, baseFP string, err error) {
 		dnsIran = iranDomains(o)
 	}
 	var dnsServers []any
-	directDNS := append([]string{}, isp...)
+	// Without the line's resolvers the proxy servers' own names would only be
+	// asked of the secure resolvers, which run through the tunnel that needs
+	// those very names to come up: it never connected. Iranian public
+	// resolvers then answer them directly.
+	bootstrap := isp
+	if len(bootstrap) == 0 {
+		bootstrap = iranResolvers
+	}
+	directDNS := append([]string{}, bootstrap...)
+	iranLeft := maxIranResolvers
 	for _, ip := range o.IranDNS {
-		if len(dnsIran) == 0 {
+		if len(dnsIran) == 0 || iranLeft == 0 {
 			break
 		}
+		iranLeft--
 		dnsServers = append(dnsServers, map[string]any{
 			"address": ip, "port": 53, "domains": dnsIran, "skipFallback": true,
 		})
 		directDNS = append(directDNS, ip)
 	}
-	for _, ip := range isp {
+	for _, ip := range bootstrap {
 		doms := hostDoms
-		if !foreignResolver[ip] {
+		if !foreignResolver[ip] && iranLeft > 0 && len(dnsIran) > 0 {
+			iranLeft--
 			doms = append(append([]string{}, hostDoms...), dnsIran...)
 		}
 		if len(doms) > 0 {
@@ -151,6 +175,13 @@ func BuildConfig(o BuildOpts) (cfgJSON []byte, baseFP string, err error) {
 	}
 	if len(dnsIran) > 0 && len(o.IranDNS) == 0 {
 		for _, ip := range iranResolvers {
+			if iranLeft == 0 {
+				break
+			}
+			if contains(bootstrap, ip) {
+				continue
+			}
+			iranLeft--
 			dnsServers = append(dnsServers, map[string]any{
 				"address": ip, "port": 53, "domains": dnsIran, "skipFallback": true,
 			})
@@ -215,8 +246,11 @@ func BuildConfig(o BuildOpts) (cfgJSON []byte, baseFP string, err error) {
 	}
 	if XrayVersion[0] >= 26 {
 		// Answer repeat lookups from cache at once, even just after expiry
-		// (refreshed in the background), and race the resolvers instead of
-		// trying them one by one: pages start loading sooner.
+		// (refreshed in the background), and race the resolvers. Asked one
+		// by one (2.6.3), one slow resolver behind the server cost every
+		// lookup up to 4 s per resolver, and so did every name that does
+		// not exist (Xray tries the next resolver on NXDOMAIN): the tunnel
+		// was "connected" but pages hardly opened.
 		dnsCfg["serveStale"] = true
 		dnsCfg["serveExpiredTTL"] = 86400
 		dnsCfg["enableParallelQuery"] = true
@@ -235,6 +269,10 @@ func BuildConfig(o BuildOpts) (cfgJSON []byte, baseFP string, err error) {
 			}
 		}
 	}
+	sniff := []string{"http", "tls", "quic"}
+	if o.NoQUIC {
+		sniff = sniff[:2]
+	}
 	// Sniffed names replace destination IPs (routeOnly false), so IP rules
 	// such as geoip:ir only match if Xray resolves the name for them.
 	routeStrategy := "AsIs"
@@ -242,7 +280,10 @@ func BuildConfig(o BuildOpts) (cfgJSON []byte, baseFP string, err error) {
 		routeStrategy = "IPIfNonMatch"
 	}
 	cfg := map[string]any{
-		"log": map[string]any{"loglevel": "warning"},
+		// No access log: Xray wrote a line for every connection and every
+		// DNS query, constant work on a small CPU that nothing reads (the
+		// site log comes from dnsmasq). Warnings and errors still show.
+		"log": map[string]any{"loglevel": "warning", "access": "none"},
 		"api": map[string]any{"tag": "api", "listen": APIAddr, "services": []string{"HandlerService"}},
 		"dns": dnsCfg,
 		"inbounds": []any{
@@ -255,7 +296,7 @@ func BuildConfig(o BuildOpts) (cfgJSON []byte, baseFP string, err error) {
 					// the server resolves it on its side, and Iranian sites
 					// sent direct are re-resolved with Iranian DNS.
 					"enabled": true, "routeOnly": false,
-					"destOverride": []string{"http", "tls", "quic"},
+					"destOverride": sniff,
 				},
 			},
 			map[string]any{
@@ -278,6 +319,13 @@ func BuildConfig(o BuildOpts) (cfgJSON []byte, baseFP string, err error) {
 				"streamSettings": map[string]any{"sockopt": sockDirect}},
 		},
 		"routing": map[string]any{"domainStrategy": routeStrategy, "rules": rules},
+		// Only the idle limit is shorter than Xray's default (300 s), so
+		// dead connections from before an outage don't pile up. The
+		// half-close limits stay at their defaults (2 s / 5 s): shorter
+		// ones cut replies that were still on their way.
+		"policy": map[string]any{
+			"levels": map[string]any{"0": map[string]any{"connIdle": 120}},
+		},
 	}
 	outs := cfg["outbounds"].([]any)
 	cfg["outbounds"] = outs[1:]
@@ -320,7 +368,7 @@ func BuildTestConfig(servers []config.Server, basePort int, isp []string) ([]byt
 	// the main Xray instance while it restarts).
 	dnsServers = append(dnsServers, "8.8.8.8", "1.1.1.1", "localhost")
 	cfg := map[string]any{
-		"log":       map[string]any{"loglevel": "error"},
+		"log":       map[string]any{"loglevel": "error", "access": "none"},
 		"dns":       map[string]any{"servers": dnsServers, "queryStrategy": "UseIPv4"},
 		"inbounds":  inbounds,
 		"outbounds": outbounds,
@@ -335,6 +383,26 @@ func BuildTestConfig(servers []config.Server, basePort int, isp []string) ([]byt
 var foreignResolver = map[string]bool{
 	"1.1.1.1": true, "1.0.0.1": true, "8.8.8.8": true, "8.8.4.4": true, "9.9.9.9": true,
 	"149.112.112.112": true, "208.67.222.222": true, "208.67.220.220": true, "94.140.14.14": true, "94.140.15.15": true,
+	"1.1.1.2": true, "1.0.0.2": true, "1.1.1.3": true, "1.0.0.3": true, "4.2.2.4": true, "4.2.2.2": true,
+	"4.2.2.1": true, "114.114.114.114": true, "114.114.115.115": true, "223.5.5.5": true, "223.6.6.6": true,
+	"119.29.29.29": true, "180.76.76.76": true, "8.26.56.26": true, "64.6.64.6": true, "77.88.8.8": true,
+}
+
+// IsForeignResolver reports a known public resolver abroad.
+func IsForeignResolver(ip string) bool { return foreignResolver[ip] }
+
+// IsDomesticResolver reports a known Iranian public resolver (the domestic
+// providers in the DNS list and the built-in fallbacks).
+func IsDomesticResolver(ip string) bool {
+	if contains(iranResolvers, ip) {
+		return true
+	}
+	for _, p := range Providers() {
+		if p.Domestic && contains(p.Servers, ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // Iranian public resolvers (Electro, Shecan), used for Iranian names after

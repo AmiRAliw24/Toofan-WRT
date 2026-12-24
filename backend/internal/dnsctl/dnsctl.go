@@ -67,7 +67,7 @@ func Apply(p Plan) error {
 	mu.Lock()
 	defer mu.Unlock()
 	content := render(p)
-	if env.Mock || content == last {
+	if env.Mock {
 		last = content
 		return nil
 	}
@@ -76,6 +76,8 @@ func Apply(p Plan) error {
 		return err
 	}
 	path := filepath.Join(dir, fileName)
+	// Compared with the file itself, not with what was written last: when
+	// something else removed it, the DNS settings stayed missing.
 	if old, err := os.ReadFile(path); err == nil && string(old) == content {
 		last = content
 		return nil

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -168,7 +169,10 @@ func (t *Tester) Test(all []config.Server, ids []string, isp []string, onResult 
 
 	var wg sync.WaitGroup
 	var omu sync.Mutex
-	sem := make(chan struct{}, 16)
+	// Every probe is a full proxy handshake; 16 at once pinned a dual-core
+	// router at 100% while the tunnel was carrying traffic too, and a
+	// failover right after an outage competes with every device's retries.
+	sem := make(chan struct{}, min(8, 2*runtime.NumCPU()))
 	for _, s := range want {
 		p := ports[s.ID]
 		if p <= 0 {
@@ -256,12 +260,14 @@ func (t *Tester) ensure(servers []config.Server, isp []string) (map[string]int, 
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, bin, "run", "-c", path)
 	cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+geo.AssetDir())
+	limitEngine(cmd) // it runs beside the main engine during a failover
 	tail := &tailBuffer{max: 4096}
 	cmd.Stdout, cmd.Stderr = tail, tail
 	if err := cmd.Start(); err != nil {
 		cancel()
 		return nil, nil, err
 	}
+	lowerPriority(cmd.Process.Pid)
 	done := make(chan struct{})
 	go func() { cmd.Wait(); close(done) }()
 

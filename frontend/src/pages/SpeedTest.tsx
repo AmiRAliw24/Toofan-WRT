@@ -3,7 +3,10 @@ import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Gauge as GaugeIcon, History,
 import { get, post } from '../api';
 import { overview } from '../app';
 import { L, ago, lang, num } from '../i18n';
-import { Badge, Btn, Card, CardHead, Gauge, Modal, Spinner, run, toast } from '../ui';
+import { errText } from '../errors';
+import { Badge, Btn, Card, CardHead, Gauge, Modal, Spinner, run, toast, press } from '../ui';
+import { Pipe } from '../netmap';
+import { CountryChip, Dir } from '../icons';
 
 interface SpeedServer { id: string; kind: string; name: string; sponsor: string; country: string; countryCode: string; host?: string; url?: string; distanceKm?: number }
 interface SpeedResult {
@@ -19,9 +22,8 @@ interface SpeedResult {
   at: number;
 }
 
-function flag(cc?: string) {
-  if (!cc || cc.length !== 2) return '🌐';
-  return String.fromCodePoint(...[...cc.toUpperCase()].map((c) => 0x1f1e6 + c.charCodeAt(0) - 65));
+function SrvIcon({ s, size }: { s: SpeedServer; size: number }) {
+  return <CountryChip cloud={s.kind === 'cloudflare'} cc={s.countryCode} size={size} title={s.country} />;
 }
 
 function serverTitle(s: SpeedServer) {
@@ -50,7 +52,7 @@ function ServerPicker({ via, onPick, onClose }: { via: string; onPick: (s: Speed
     setList(null);
     get<{ servers: SpeedServer[]; error?: string }>(`/speedtest/servers?via=${via}&q=${encodeURIComponent(query)}`)
       .then((d) => { setList(d.servers); setErr(d.error || ''); })
-      .catch((e) => { setList([]); setErr(e.message); });
+      .catch((e) => { setList([]); setErr(errText(e.message)); });
   };
   useEffect(() => load(''), []);
   return (
@@ -69,10 +71,10 @@ function ServerPicker({ via, onPick, onClose }: { via: string; onPick: (s: Speed
       {!list && <div class="row" style="justify-content:center;padding:20px"><Spinner /></div>}
       <div class="card" style="box-shadow:none">
         {(list || []).map((s) => (
-          <div class="list-item clickable" onClick={() => { onPick(s); onClose(); }}>
-            <span style="font-size:22px">{s.kind === 'cloudflare' ? '☁️' : flag(s.countryCode)}</span>
+          <div class="list-item clickable" {...press(() => { onPick(s); onClose(); })}>
+            <SrvIcon s={s} size={32} />
             <div class="grow" style="min-width:0">
-              <div class="truncate" style="font-weight:700"><bdi>{serverTitle(s)}</bdi></div>
+              <div class="truncate" dir="auto" style="font-weight:700">{serverTitle(s)}</div>
               <div class="tiny faint truncate">{serverSub(s)}</div>
             </div>
             {s.countryCode === 'IR' && <Badge tone="violet">{L('داخلی', 'Iran')}</Badge>}
@@ -102,6 +104,9 @@ export function SpeedTest() {
   const [history, setHistory] = useState<SpeedResult[]>([]);
   lang.value;
 
+  // The tunnel dropped while it was selected: that test can't run.
+  useEffect(() => { if (o && !tunnelUp && !r?.running) setVia('direct'); }, [tunnelUp, !!o]);
+
   // Default destination per path: remembered choice, else nearest server.
   useEffect(() => {
     const saved = store('speed.server.' + via) as SpeedServer | null;
@@ -117,6 +122,7 @@ export function SpeedTest() {
     let t: number;
     let alive = true;
     const poll = async () => {
+      if (document.hidden) { t = window.setTimeout(poll, 1000); return; }
       try {
         const v = await get<SpeedResult>('/speedtest');
         if (!alive) return;
@@ -126,7 +132,7 @@ export function SpeedTest() {
         });
         t = window.setTimeout(poll, v.running ? 400 : 3000);
       } catch {
-        t = window.setTimeout(poll, 3000);
+        if (alive) t = window.setTimeout(poll, 3000);
       }
     };
     poll();
@@ -167,18 +173,18 @@ export function SpeedTest() {
               ) : (
                 <>
                   <div style="font-weight:800"><bdi>{o?.proxy.server?.name || L('تونل', 'Tunnel')}</bdi></div>
-                  <div class="tiny faint mono">{o?.exit?.ip ? `${flag(o.exit.countryCode)} ${o.exit.ip}` : ''}</div>
+                  <div class="tiny faint mono flow-line">{o?.exit?.ip ? <><CountryChip cc={o.exit.countryCode} size={16} /> {o.exit.ip}</> : ''}</div>
                 </>
               )}
             </div>
-            <div class="speed-arrow"><Arrow size={22} /></div>
+            <div class="speed-arrow"><Pipe state={running ? 'on' : 'off'} pace={running ? '0.9s' : undefined} dir={phase === 'download' ? 'in' : phase === 'upload' ? 'out' : 'both'} />{!running && <Arrow size={22} />}</div>
             <div class="speed-end">
               <div class="tiny faint">{L('به (مقصد)', 'To')}</div>
               {server ? (
                 <div class="row" style="margin-top:8px;gap:10px">
-                  <span style="font-size:26px">{server.kind === 'cloudflare' ? '☁️' : flag(server.countryCode)}</span>
+                  <SrvIcon s={server} size={38} />
                   <div class="grow" style="min-width:0">
-                    <div class="truncate" style="font-weight:800"><bdi>{serverTitle(server)}</bdi></div>
+                    <div class="truncate" dir="auto" style="font-weight:800">{serverTitle(server)}</div>
                     <div class="tiny faint truncate">{serverSub(server)}</div>
                   </div>
                 </div>
@@ -191,7 +197,7 @@ export function SpeedTest() {
             {running || phase === 'done' ? (
               <>
                 <Gauge value={live} max={Math.max(50, Math.ceil((Math.max(r!.downMbps, r!.upMbps) * 1.25) / 10) * 10)}
-                  label={phase === 'upload' ? L('آپلود', 'Upload') : L('دانلود', 'Download')} unit="Mbps" />
+                  label={phase === 'upload' ? L('آپلود', 'Upload') : L('دانلود', 'Download')} unit="Mbps" color={phase === 'upload' ? 'var(--up)' : 'var(--down)'} />
                 <div class="muted small row" style="gap:12px;justify-content:center;flex-wrap:wrap">
                   {phase === 'ping' && L('اندازه‌گیری پینگ و جیتر…', 'Measuring ping and jitter…')}
                   {phase === 'download' && L('در حال دانلود…', 'Downloading…')}
@@ -234,17 +240,17 @@ export function SpeedTest() {
         <CardHead icon={<History size={20} />} title={L('تست‌های قبلی', 'Previous tests')} />
         {history.length === 0 && <div class="card-body muted small">{L('هنوز تستی انجام نشده است.', 'No tests yet.')}</div>}
         {history.map((h) => (
-          <div class="list-item">
-            <span style="font-size:20px">{h.server.kind === 'cloudflare' ? '☁️' : flag(h.server.countryCode)}</span>
+          <div class="list-item row-split" key={h.at}>
+            <SrvIcon s={h.server} size={32} />
             <div class="grow" style="min-width:0">
               <div class="row" style="gap:6px">
-                <b class="truncate"><bdi>{serverTitle(h.server)}</bdi></b>
+                <b class="truncate" dir="auto">{serverTitle(h.server)}</b>
                 <Badge tone={h.via === 'tunnel' ? 'ok' : undefined}>{h.via === 'tunnel' ? L('تونل', 'tunnel') : L('مستقیم', 'direct')}</Badge>
               </div>
               <div class="tiny faint">{ago(h.at)}</div>
             </div>
-            <div class="ltr small" style="text-align:end;line-height:1.5">
-              <div><b>↓ {num(h.downMbps, 1)}</b> · ↑ {num(h.upMbps, 1)} <span class="faint">Mbps</span></div>
+            <div class="ltr small row-end" style="text-align:end;line-height:1.5">
+              <div><b><Dir d="down" /> {num(h.downMbps, 1)}</b> · <Dir d="up" /> {num(h.upMbps, 1)} <span class="faint">Mbps</span></div>
               <div class="faint">{num(h.pingMs)} ms · ±{num(h.jitterMs)}</div>
             </div>
           </div>

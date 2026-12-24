@@ -132,14 +132,37 @@ func (c *Controller) release() {
 	env.Run(10*time.Second, "/etc/init.d/led", "restart")
 }
 
+// Frame periods: a breathing colour needs ~25 frames a second to look
+// smooth; a steady one only has to follow state changes. The old loop ran
+// 20 frames a second all the time and read the whole config on each one.
+const (
+	animFrame   = 40 * time.Millisecond
+	steadyFrame = 500 * time.Millisecond
+	idleFrame   = 2 * time.Second // "default" mode: OpenWrt owns the LEDs
+	statusEvery = time.Second     // the state behind the colour changes slowly
+)
+
 func (c *Controller) Run() {
 	if !c.Supported() {
 		return
 	}
-	t := time.NewTicker(50 * time.Millisecond)
-	defer t.Stop()
-	for now := range t.C {
-		c.frame(now)
+	var st Status
+	var stAt time.Time
+	for {
+		now := env.Now()
+		cfg := c.Config()
+		if now.Sub(stAt) >= statusEvery {
+			st, stAt = c.Status(), now
+		}
+		pulse := c.frame(now, cfg, st)
+		switch {
+		case cfg.Mode == "default":
+			time.Sleep(idleFrame)
+		case pulse > 0:
+			time.Sleep(animFrame)
+		default:
+			time.Sleep(steadyFrame)
+		}
 	}
 }
 
@@ -152,15 +175,14 @@ var (
 	colWhite  = RGB{1, 1, 1}
 )
 
-func (c *Controller) frame(now time.Time) {
-	cfg := c.Config()
+// frame draws one frame and returns the pulse period in use (0 = steady).
+func (c *Controller) frame(now time.Time, cfg config.LED, st Status) int {
 	if cfg.Mode == "default" {
 		c.mu.Lock()
 		c.release()
 		c.mu.Unlock()
-		return
+		return 0
 	}
-	st := c.Status()
 	col, pulse := c.pick(cfg, st, now)
 	level := float64(cfg.Brightness) / 100
 	if level <= 0 {
@@ -174,20 +196,21 @@ func (c *Controller) frame(now time.Time) {
 	if cfg.NightOff && inWindow(now, cfg.NightFrom, cfg.NightTo) && !st.SpeedTest {
 		level = 0
 	}
-	if cfg.Mode == "off" {
-		level = 0
+	if cfg.Mode == "off" || level == 0 {
+		level, pulse = 0, 0 // dark: nothing to animate
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.current = RGB{col.R * level, col.G * level, col.B * level}
 	if env.Mock {
-		return
+		return pulse
 	}
 	c.takeOver()
 	c.write(c.red, col.R*level)
 	c.write(c.green, col.G*level)
 	c.write(c.blue, col.B*level)
 	c.write(c.white, 0)
+	return pulse
 }
 
 // pick returns the colour and pulse period in ms (0 = steady).
@@ -262,6 +285,8 @@ func (c *Controller) pick(cfg config.LED, st Status, now time.Time) (RGB, int) {
 		return colCyan, 0
 	case "killswitch", "safe":
 		return colRed, 1500
+	case "waiting": // the line itself is down
+		return colRed, 2500
 	default: // connecting, degraded, fallback
 		return colYellow, 2000
 	}

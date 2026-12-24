@@ -15,6 +15,11 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o 
 cd ..
 
 cp -r openwrt/files openwrt/install.sh openwrt/uninstall.sh "$OUT/"
+# A CRLF script (a Windows checkout) breaks the install on the router.
+if grep -rlI "$(printf '\r')" "$OUT/install.sh" "$OUT/uninstall.sh" "$OUT/files"; then
+	echo "scripts above have CRLF line endings; fix the checkout (see .gitattributes)" >&2
+	exit 1
+fi
 
 # Offline package bundles, for routers that can't reach downloads.openwrt.org.
 # offline-*.list are required, optional-*.list enable extra features.

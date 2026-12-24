@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"math/rand"
 	"net"
 	"sync"
@@ -72,7 +73,7 @@ func (c *Core) TestDNS() []DNSResult {
 					r.OK, r.Ms, r.Server, r.Error = true, int(time.Since(start).Milliseconds()), sv, ""
 					break
 				}
-				r.Error = err.Error()
+				r.Error = dnsErr(err)
 			}
 			if r.OK && p.Domestic && p.ID != "isp" && len(iran) > 0 {
 				ips, err := resolveVia(net.JoinHostPort(r.Server, "53"), dnsTestSanctions)
@@ -84,6 +85,24 @@ func (c *Core) TestDNS() []DNSResult {
 	}
 	wg.Wait()
 	return out
+}
+
+// dnsErr shortens resolver errors such as "lookup www.aparat.com on
+// [::1]:53: dial udp 10.202.10.11:53: i/o timeout" (the address in front
+// is Go's placeholder, not the server asked).
+func dnsErr(err error) string {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "timeout"
+	}
+	var de *net.DNSError
+	if errors.As(err, &de) {
+		if de.IsNotFound {
+			return "no such name"
+		}
+		return de.Err
+	}
+	return err.Error()
 }
 
 // providersLoop refreshes the DNS list from the project repository once a

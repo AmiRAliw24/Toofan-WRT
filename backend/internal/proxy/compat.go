@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
@@ -43,10 +44,50 @@ func DetectXrayVersion(bin string) string {
 var (
 	pinMu    sync.Mutex
 	pinCache = map[string]string{}
+	pinFail  = map[string]pinErr{}
 )
 
-// certPin fetches the server's certificate and returns its SHA-256, the
-// replacement Xray 26 requires for "allowInsecure" (self-signed servers).
+type pinErr struct {
+	at  time.Time
+	err error
+}
+
+// pinFailTTL: a server whose certificate could not be read is not dialled
+// again for a while, so a test of many servers doesn't wait 6 s on each
+// dead one every time.
+const pinFailTTL = 2 * time.Minute
+
+// DirectResolvers returns DNS servers the panel may ask directly (the line's
+// own). Set by the manager; dnsmasq can't be used for this, as it may point
+// at the very tunnel that is being (re)built.
+var DirectResolvers func() []string
+
+func directResolver() *net.Resolver {
+	var list []string
+	if DirectResolvers != nil {
+		list = ispResolvers(DirectResolvers())
+	}
+	list = append(list, iranResolvers...)
+	list = append(list, "1.1.1.1")
+	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		var last error
+		for _, ip := range list {
+			c, err := d.DialContext(ctx, network, net.JoinHostPort(ip, "53"))
+			if err == nil {
+				return c, nil
+			}
+			last = err
+		}
+		return nil, last
+	}}
+}
+
+// certPin fetches the server's certificate chain and returns the SHA-256 of
+// each certificate, comma separated: the replacement Xray 26 requires for
+// "allowInsecure". The leaf alone broke servers behind a CDN, whose edges
+// hand out different leaf certificates; Xray accepts a match on any pinned
+// hash, and a CA hash still checks the leaf against it.
 func certPin(host string, port int, sni string) (string, error) {
 	key := fmt.Sprintf("%s:%d/%s", host, port, sni)
 	pinMu.Lock()
@@ -54,12 +95,26 @@ func certPin(host string, port int, sni string) (string, error) {
 		pinMu.Unlock()
 		return v, nil
 	}
+	if f, ok := pinFail[key]; ok && time.Since(f.at) < pinFailTTL {
+		pinMu.Unlock()
+		return "", f.err
+	}
 	pinMu.Unlock()
-	d := &net.Dialer{Timeout: 6 * time.Second}
-	conn, err := tls.DialWithDialer(d, "tcp", net.JoinHostPort(host, strconv.Itoa(port)), &tls.Config{
-		ServerName: sni, InsecureSkipVerify: true, // we only read the certificate to pin it
-	})
+	d := &net.Dialer{Timeout: 6 * time.Second, Resolver: directResolver()}
+	var conn *tls.Conn
+	var err error
+	for try := 0; try < 2; try++ { // filtered lines drop single handshakes
+		conn, err = tls.DialWithDialer(d, "tcp", net.JoinHostPort(host, strconv.Itoa(port)), &tls.Config{
+			ServerName: sni, InsecureSkipVerify: true, // we only read the certificate to pin it
+		})
+		if err == nil {
+			break
+		}
+	}
 	if err != nil {
+		pinMu.Lock()
+		pinFail[key] = pinErr{time.Now(), err}
+		pinMu.Unlock()
 		return "", err
 	}
 	defer conn.Close()
@@ -67,10 +122,15 @@ func certPin(host string, port int, sni string) (string, error) {
 	if len(certs) == 0 {
 		return "", fmt.Errorf("no certificate")
 	}
-	sum := sha256.Sum256(certs[0].Raw)
-	pin := hex.EncodeToString(sum[:])
+	hashes := make([]string, 0, len(certs))
+	for _, c := range certs {
+		sum := sha256.Sum256(c.Raw)
+		hashes = append(hashes, hex.EncodeToString(sum[:]))
+	}
+	pin := strings.Join(hashes, ",")
 	pinMu.Lock()
 	pinCache[key] = pin
+	delete(pinFail, key)
 	pinMu.Unlock()
 	return pin, nil
 }

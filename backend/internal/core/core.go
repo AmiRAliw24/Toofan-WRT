@@ -5,11 +5,15 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"toofanwrt/internal/firmware"
 	"toofanwrt/internal/multiwan"
@@ -42,21 +46,27 @@ type Core struct {
 	Incidents *Incidents
 	Sites     *sitelog.Log
 	Balance   *multiwan.Manager
+	Journal   *journal
 	// PanelPorts are the ports the UI listens on (for the WAN lock).
 	PanelPorts []int
 
 	applyMu sync.Mutex
 	sqmKey  string
 
-	infoMu    sync.Mutex
-	lineInfo  netinfo.Info
-	exitInfo  netinfo.Info
-	exitFor   string
-	pending   chan struct{}
-	meter     speedMeter
-	iranMu    sync.RWMutex
-	iranCIDRs []string // guarded by iranMu; replaced when geo files update
-	lastErr   string
+	infoMu   sync.Mutex
+	lineInfo netinfo.Info
+	exitInfo netinfo.Info
+	exitFor  string
+	pending  chan struct{}
+	meter    speedMeter
+	// engineGuardAt: when the CPU guard last found Xray spinning (its
+	// goroutine only).
+	engineGuardAt time.Time
+	ispMu         sync.Mutex
+	ispLast       []string
+	iranMu        sync.RWMutex
+	iranCIDRs     []string     // guarded by iranMu; replaced when geo files update
+	lastErr       atomic.Value // string: the last firewall error, read by the API while apply runs
 }
 
 func New(store *config.Store, xrayBin, xrayCompatBin string) *Core {
@@ -73,30 +83,34 @@ func New(store *config.Store, xrayBin, xrayCompatBin string) *Core {
 		ISPDNS:        c.ispDNS,
 		OnModeChange:  c.RequestApply,
 		KernelIran:    func() bool { return len(c.iran()) > 0 },
+		NetUp:         c.netUp,
 	}
+	c.Journal = newJournal("/etc/toofanwrt/journal.jsonl")
+	c.Proxy.OnEvent = c.Journal.Add
 	c.Proxy.Init()
+	c.Proxy.SeedEvents(c.Journal.Events(40))
 	c.Balance = multiwan.New()
 	c.Balance.OnChange = c.RequestApply
-	bc := store.Get().Balance
+	bc := store.View().Balance
 	c.Balance.Configure(bc.Enabled, bc.Weights)
 	c.Quality = NewQuality(c)
 	c.Incidents = NewIncidents("/etc/toofanwrt/incidents.json")
 	c.LED = led.New()
-	c.LED.Config = func() config.LED { return c.Store.Get().LED }
+	c.LED.Config = func() config.LED { return c.Store.View().LED }
 	c.LED.Status = c.ledStatus
 	c.Devices.OnIPsChanged = c.RequestApply
 	c.Sites = sitelog.New(c.Devices.MACForIP)
-	lastFP := proxyFingerprint(store.Get())
+	lastFP := proxyFingerprint(store.View())
 	var fpMu sync.Mutex
 	store.OnChange(func() {
-		bc := store.Get().Balance
+		bc := store.View().Balance
 		c.Balance.Configure(bc.Enabled, bc.Weights)
 		c.RequestApply()
 		fpMu.Lock()
 		defer fpMu.Unlock()
 		// Only proxy/DNS edits concern the engine; renaming a device must not
 		// make the watchdog re-test servers.
-		if fp := proxyFingerprint(store.Get()); fp != lastFP {
+		if fp := proxyFingerprint(store.View()); fp != lastFP {
 			lastFP = fp
 			c.Proxy.Kick()
 		}
@@ -113,6 +127,8 @@ func (c *Core) Start() {
 	go c.Proxy.Run()
 	go c.Quality.Run()
 	go c.guardLoop()
+	go c.cpuGuardLoop()
+	go c.uplinkGuardLoop()
 	go c.LED.Run()
 	go c.nightly()
 	go c.infoLoop()
@@ -171,7 +187,7 @@ func (c *Core) geoLoop() {
 	time.Sleep(90 * time.Second) // let the line and the tunnel come up
 	for {
 		wait := 6 * time.Hour
-		if c.Store.Get().Geo.AutoUpdate && !geo.CurrentJob().Running {
+		if c.Store.View().Geo.AutoUpdate && !geo.CurrentJob().Running {
 			m := geo.LoadMeta()
 			if !geo.Downloaded() || time.Since(time.Unix(m.UpdatedAt, 0)) > 7*24*time.Hour {
 				if _, err := c.UpdateGeo(); err != nil {
@@ -238,7 +254,7 @@ func (c *Core) ledStatus() led.Status {
 	mbps, _ := c.SpeedEstimate()
 	return led.Status{
 		SpeedMbps: mbps,
-		WANUp:     w.Up, ProxyMode: c.Proxy.Mode(), Split: c.Store.Get().Proxy.SplitIran,
+		WANUp:     w.Up, ProxyMode: c.Proxy.Mode(), Split: c.Store.View().Proxy.SplitIran,
 		ExtPingMs: q.Ext, SpeedTest: sp.Running, SpeedGrade: grade,
 	}
 }
@@ -248,13 +264,13 @@ func (c *Core) nightly() {
 	last := ""
 	for {
 		time.Sleep(time.Minute)
-		now := time.Now()
+		now := env.Now()
 		day := now.Format("2006-01-02")
 		if now.Hour() != 4 || last == day {
 			continue
 		}
 		last = day
-		if c.Store.Get().SmartWiFi {
+		if c.Store.View().SmartWiFi {
 			for _, band := range []string{"2g", "5g"} {
 				if _, err := wifi.Optimize(band, true); err != nil {
 					env.Logf("smart wifi %s: %v", band, err)
@@ -288,7 +304,9 @@ const RestartMarker = "/tmp/toofanwrt-restarting"
 
 func (c *Core) Shutdown() {
 	c.Proxy.Stop()
+	c.Store.Flush()
 	c.Devices.SaveUsage()
+	c.Quality.Save()
 	if _, err := os.Stat(RestartMarker); err == nil {
 		os.Remove(RestartMarker)
 		return
@@ -316,19 +334,112 @@ func (c *Core) loadIran() {
 	env.Logf("loaded %d Iranian networks", len(cidrs))
 }
 
+// ispDNS returns the upstream line's resolvers. The last non-empty list is
+// kept through an outage: the list feeds Xray's config, and a list that
+// blinked empty on every line flap meant a full Xray restart, with its geo
+// files reloaded, each time. The line's order is kept: its first resolver
+// (usually the modem) answers Iranian names; sorting put a public foreign
+// one such as 114.114.114.114 first.
 func (c *Core) ispDNS() []string {
+	var cur []string
 	w := c.Sampler.WAN()
-	if len(w.DNS) > 0 {
-		return w.DNS
+	switch {
+	case len(w.DNS) > 0:
+		cur = w.DNS
+	case env.Mock:
+		cur = []string{"192.168.1.1"}
+	default:
+		if st, err := system.WANStatus(); err == nil {
+			cur = st.DNS
+		}
 	}
+	cur = domesticOnly(cur, c.iran())
+	c.ispMu.Lock()
+	defer c.ispMu.Unlock()
+	if len(cur) > 0 {
+		c.ispLast = append([]string(nil), cur...)
+	}
+	return append([]string(nil), c.ispLast...)
+}
+
+// ISPDNS is the line's resolvers the router actually uses, and those the
+// line offered but were left out as foreign (for the DNS page).
+func (c *Core) ISPDNS() (used, ignored []string) {
+	used = c.ispDNS()
+	for _, d := range c.rawISPDNS() {
+		if !slices.Contains(used, d) {
+			ignored = append(ignored, d)
+		}
+	}
+	return used, ignored
+}
+
+// domesticOnly drops foreign public resolvers from the line's list. Some
+// modems hand out a public one abroad as the second DNS (Mobinnet's gives
+// 114.114.114.114, a Chinese resolver): Iranian names were then also asked
+// of it, and its answers point Iranian CDNs at foreign edges, so Iranian
+// sites opened slowly or not at all, and with the tunnel off dnsmasq used
+// it for everything. Kept: private addresses (the modem), addresses inside
+// Iran, and known Iranian resolvers. If nothing is left the list stays.
+func domesticOnly(list, iranCIDRs []string) []string {
+	var out []string
+	for _, s := range list {
+		ip := net.ParseIP(s)
+		switch {
+		case ip == nil || ip.To4() == nil:
+			continue // IPv6 resolvers: the router runs on IPv4
+		case ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified():
+		case proxy.IsDomesticResolver(s):
+		case proxy.IsForeignResolver(s):
+			continue
+		case len(iranCIDRs) > 0:
+			if !inCIDRs(s, iranCIDRs) {
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return list
+	}
+	return out
+}
+
+// netTargets answer on the open internet without DNS: public resolvers
+// abroad and in Iran (the ISP's own resolvers are added at run time).
+var netTargets = []string{"1.1.1.1:443", "8.8.8.8:443", "9.9.9.9:443", "178.22.122.100:53", "185.51.200.2:53"}
+
+// netUp reports whether the internet works outside the tunnel, so the
+// proxy watchdog can tell a dead line from a dead server. The router's own
+// connections never go through Xray, and only IP addresses are dialled, so
+// a broken tunnel (or tunnel DNS) can't make this fail.
+func (c *Core) netUp() bool {
 	if env.Mock {
-		return []string{"192.168.1.1"}
+		_, err := os.Stat(filepath.Join(env.DataDir, "netdown"))
+		return err != nil // touch <data>/netdown to simulate an outage
 	}
-	st, err := system.WANStatus()
-	if err == nil {
-		return st.DNS
+	targets := append([]string{}, netTargets...)
+	for _, d := range c.ispDNS() {
+		if ip := net.ParseIP(d); ip != nil && !ip.IsPrivate() && !ip.IsLoopback() {
+			targets = append(targets, net.JoinHostPort(d, "53"))
+		}
 	}
-	return nil
+	ok := make(chan bool, len(targets))
+	for _, t := range targets {
+		go func(t string) {
+			cn, err := net.DialTimeout("tcp", t, 3*time.Second)
+			if err == nil {
+				cn.Close()
+			}
+			ok <- err == nil
+		}(t)
+	}
+	for range targets {
+		if <-ok {
+			return true // the rest finish on their own within 3 s
+		}
+	}
+	return false
 }
 
 // Reapply forces a full refresh, including the shaper (after WAN restarts).
@@ -363,13 +474,16 @@ func (c *Core) guardLoop() {
 		if !fw.Exists() {
 			env.Logf("nft table missing, restoring")
 			c.RequestApply()
+		} else if c.Proxy.Capturing() {
+			fw.OpenTunnelInput() // a firewall reload drops it
 		}
 		// Without dnsmasq the whole network loses DNS.
 		if !dnsctl.Running() {
 			env.Logf("dnsmasq is not running, recovering")
 			dnsctl.Recover()
 		}
-		if k := strings.Join(c.directNetdevs(c.Store.Get()), ","); k != last {
+		k := strings.Join(c.directNetdevs(c.Store.View()), ",") + "|" + strings.Join(c.ispDNS(), ",")
+		if k != last {
 			last = k
 			c.RequestApply()
 		}
@@ -429,7 +543,7 @@ func lanIfaces(guest bool) (proxied, all []string) {
 func (c *Core) apply() {
 	c.applyMu.Lock()
 	defer c.applyMu.Unlock()
-	cfg := c.Store.Get()
+	cfg := c.Store.View()
 	ips := c.Devices.IPs()
 
 	proxied, all := lanIfaces(cfg.Proxy.GuestProxy)
@@ -443,9 +557,16 @@ func (c *Core) apply() {
 		WANDev:     c.Sampler.WAN().Device,
 		PanelPorts: append(append([]int{}, c.PanelPorts...), luci.AltPort),
 		ForceDNS:   !cfg.DNS.ClientDNS,
+		BlockQUIC:  !cfg.Proxy.AllowQUIC,
 		Balance:    c.Balance.Plan(),
 		// "speed" (the default) spreads every connection.
 		BalanceSticky: cfg.Balance.Mode == "stable",
+	}
+	// With shared connections a new one costs almost nothing; without, each
+	// is a TLS handshake and about eight a second fill the router's CPU.
+	plan.DeviceSyn = 60
+	if !c.Proxy.CheapConnections() {
+		plan.DeviceSyn = 6
 	}
 	for _, l := range plan.Balance {
 		plan.WANDevs = append(plan.WANDevs, l.Dev)
@@ -479,10 +600,10 @@ func (c *Core) apply() {
 		}
 	}
 	if err := fw.Apply(plan); err != nil {
-		c.lastErr = err.Error()
+		c.lastErr.Store(err.Error())
 		env.Logf("firewall: %v", err)
 	} else {
-		c.lastErr = ""
+		c.lastErr.Store("")
 	}
 
 	dp := dnsctl.Plan{LogQueries: cfg.DNS.LogSites}
@@ -493,6 +614,10 @@ func (c *Core) apply() {
 		dp.Servers = p.Servers
 	} else if cfg.DNS.Provider == "custom" && cfg.DNS.Custom != "" && !strings.Contains(cfg.DNS.Custom, "://") {
 		dp.Servers = strings.Fields(strings.ReplaceAll(cfg.DNS.Custom, ",", " "))
+	} else if isp := c.ispDNS(); len(isp) > 0 && !sameSet(isp, c.rawISPDNS()) {
+		// The line's own list held a foreign resolver: only the domestic
+		// ones are used (guardLoop follows changes of the list).
+		dp.Servers = isp
 	}
 	if err := dnsctl.Apply(dp); err != nil {
 		env.Logf("dns: %v", err)
@@ -500,10 +625,17 @@ func (c *Core) apply() {
 	c.applySQM(cfg)
 }
 
-func (c *Core) LastError() string { return c.lastErr }
+func (c *Core) LastError() string { s, _ := c.lastErr.Load().(string); return s }
 
+// proxyFingerprint ignores the measurement fields of servers (latency, test
+// time/error): they change on every test and are not settings.
 func proxyFingerprint(cfg *config.Config) string {
-	b, _ := json.Marshal([]any{cfg.Proxy, cfg.DNS})
+	p := cfg.Proxy
+	p.Servers = append([]config.Server(nil), p.Servers...)
+	for i := range p.Servers {
+		p.Servers[i].LatencyMs, p.Servers[i].TestedAt, p.Servers[i].TestError = 0, 0, ""
+	}
+	b, _ := json.Marshal([]any{p, cfg.DNS})
 	return string(b)
 }
 
@@ -513,4 +645,31 @@ func lower(xs []string) []string {
 		out[i] = strings.ToLower(x)
 	}
 	return out
+}
+
+// rawISPDNS is the line's resolver list as the WAN reports it.
+func (c *Core) rawISPDNS() []string {
+	if w := c.Sampler.WAN(); len(w.DNS) > 0 {
+		return w.DNS
+	}
+	if st, err := system.WANStatus(); err == nil && !env.Mock {
+		return st.DNS
+	}
+	return nil
+}
+
+func sameSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	m := map[string]bool{}
+	for _, x := range a {
+		m[x] = true
+	}
+	for _, x := range b {
+		if !m[x] {
+			return false
+		}
+	}
+	return true
 }

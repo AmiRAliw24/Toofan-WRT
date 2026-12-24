@@ -145,7 +145,7 @@ func Get() (State, error) {
 				b.LiveChannel = ch
 			}
 		}
-		b.Uplink = RadioUplink(r)
+		b.Uplink = radioUplinkIn(m, r)
 		if b.Uplink != "" {
 			b.Channel = "auto" // it follows the modem whatever the config says
 		}
@@ -381,6 +381,9 @@ func SetGuest(g Guest) error {
 	st, err := Get()
 	if err != nil {
 		return err
+	}
+	if !g.Enabled && !st.Guest.Exists {
+		return nil // turning off a guest network that was never made
 	}
 	b := uci.NewBatch()
 	if !st.Guest.Exists {

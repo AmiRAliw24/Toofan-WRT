@@ -1,0 +1,6 @@
+# Everything here runs on the router's /bin/sh: a Windows checkout must not
+# turn the scripts into CRLF, or install.sh fails on its first line.
+*.sh            text eol=lf
+openwrt/files/** text eol=lf
+openwrt/*.list  text eol=lf
+VERSION         text eol=lf

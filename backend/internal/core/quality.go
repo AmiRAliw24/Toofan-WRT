@@ -49,15 +49,17 @@ func (q *Quality) Run() {
 		if !first {
 			<-t.C
 		}
+		s := settle(q.measure, time.Sleep, first)
 		first = false
-		s := q.measure()
 		q.c.Incidents.Observe("line", s.Dom >= 0 || s.Ext >= 0)
 		if s.Dom >= 0 {
 			q.c.Incidents.Observe("international", s.Ext >= 0)
 		}
-		if q.c.Store.Get().Proxy.Enabled {
+		if q.c.Store.View().Proxy.Enabled {
 			m := q.c.Proxy.Mode()
-			q.c.Incidents.Observe("tunnel", m == proxy.ModeConnected || m == proxy.ModeConnecting)
+			q.c.Incidents.Observe("tunnel", m == proxy.ModeConnected || m == proxy.ModeConnecting || m == proxy.ModeWaiting) // a dead line is the line's incident
+		} else {
+			q.c.Incidents.Observe("tunnel", true) // switched off: close an open incident instead of letting it run for days
 		}
 		q.mu.Lock()
 		q.samples = append(q.samples, s)
@@ -65,10 +67,19 @@ func (q *Quality) Run() {
 			q.samples = q.samples[len(q.samples)-maxSamples:]
 		}
 		q.mu.Unlock()
+		// A week of samples is a few hundred KB of JSON: written hourly (and
+		// at shutdown) to spare the flash, not every 15 minutes.
 		saveEvery++
-		if saveEvery%15 == 0 && !env.Mock {
+		if saveEvery%60 == 0 && !env.Mock {
 			q.save()
 		}
+	}
+}
+
+// Save writes the history now (on shutdown).
+func (q *Quality) Save() {
+	if !env.Mock {
+		q.save()
 	}
 }
 
@@ -79,6 +90,31 @@ func (q *Quality) save() {
 	os.MkdirAll("/etc/toofanwrt", 0o700)
 	os.WriteFile(q.path+".tmp", b, 0o600)
 	os.Rename(q.path+".tmp", q.path)
+}
+
+// settle looks again before calling a failed check an outage. Right after a
+// start the router's DNS still points at a tunnel that is only coming up,
+// so every update of the panel used to log a minute without internet; later
+// on, one lost packet did.
+func settle(measure func() Sample, sleep func(time.Duration), starting bool) Sample {
+	wait, tries := 5*time.Second, 1
+	if starting {
+		wait, tries = 10*time.Second, 3
+	}
+	s := measure()
+	for ; tries > 0 && (s.Dom < 0 || s.Ext < 0); tries-- {
+		sleep(wait)
+		// What answered once is up; the other half gets another chance.
+		n := measure()
+		if n.Dom < 0 {
+			n.Dom = s.Dom
+		}
+		if n.Ext < 0 {
+			n.Ext = s.Ext
+		}
+		s = n
+	}
+	return s
 }
 
 func (q *Quality) measure() Sample {
@@ -137,6 +173,14 @@ type QualityReport struct {
 	LastDom    int      `json:"lastDom"`
 }
 
+// worse picks the worse of two latencies; a failure (-1) beats any number.
+func worse(a, b int) int {
+	if a < 0 || b < 0 {
+		return -1
+	}
+	return max(a, b)
+}
+
 // Report summarises a window, downsampled to at most ~240 points.
 func (q *Quality) Report(window time.Duration) QualityReport {
 	q.mu.RLock()
@@ -180,12 +224,7 @@ func (q *Quality) Report(window time.Duration) QualityReport {
 		// Keep the worst value of each bucket so spikes stay visible.
 		b := in[i]
 		for j := i + 1; j < i+step && j < len(in); j++ {
-			if in[j].Ext > b.Ext || in[j].Ext < 0 {
-				b.Ext = in[j].Ext
-			}
-			if in[j].Dom > b.Dom || in[j].Dom < 0 {
-				b.Dom = in[j].Dom
-			}
+			b.Ext, b.Dom = worse(b.Ext, in[j].Ext), worse(b.Dom, in[j].Dom)
 		}
 		r.Samples = append(r.Samples, b)
 	}

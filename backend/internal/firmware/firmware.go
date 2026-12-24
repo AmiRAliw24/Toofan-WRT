@@ -27,7 +27,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"toofanwrt/internal/env"
@@ -768,7 +767,7 @@ func Flash() error {
 	if err := os.WriteFile(KeepPath, []byte(keep), 0o644); err != nil {
 		return undo(err)
 	}
-	syscall.Sync()
+	env.Sync()
 	if err := flashFn(imagePath()); err != nil {
 		os.Remove(MarkerPath)
 		return undo(fmt.Errorf("sysupgrade did not start: %v", err))
@@ -785,7 +784,7 @@ func startSysupgrade(img string) error {
 	}
 	cmd := exec.Command("sysupgrade", img)
 	cmd.Stdout, cmd.Stderr = logf, logf
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	env.Detach(cmd)
 	if err := cmd.Start(); err != nil {
 		logf.Close()
 		return err

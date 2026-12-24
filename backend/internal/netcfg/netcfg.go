@@ -183,6 +183,9 @@ func SetLAN(l LAN) error {
 	if !validIP(l.IPAddr) || !validIP(l.Netmask) {
 		return errors.New("enter a valid IP and netmask")
 	}
+	if ones, bits := net.IPMask(net.ParseIP(l.Netmask).To4()).Size(); bits == 0 || ones < 8 || ones > 30 {
+		return errors.New("invalid netmask (use one like 255.255.255.0)")
+	}
 	ip := net.ParseIP(l.IPAddr).To4()
 	if !ip.IsPrivate() {
 		return errors.New("use a private address (192.168.x.x, 10.x.x.x or 172.16-31.x.x)")

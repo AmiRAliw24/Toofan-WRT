@@ -18,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"toofanwrt/internal/env"
@@ -224,15 +223,39 @@ func Version(bin string) string {
 	if bin == "" {
 		return ""
 	}
+	// Starting Xray (a 30 MB binary) costs a second of CPU on a small
+	// router; the answer only changes when the file does.
+	st, err := os.Stat(bin)
+	if err != nil {
+		return ""
+	}
+	key := fmt.Sprintf("%s|%d|%d", bin, st.Size(), st.ModTime().UnixNano())
+	verMu.Lock()
+	v, ok := verCache[key]
+	verMu.Unlock()
+	if ok {
+		return v
+	}
 	out, err := env.Run(10*time.Second, bin, "version")
 	if err != nil {
 		return ""
 	}
-	if v, ok := ParseVersion(out); ok {
-		return fmt.Sprintf("%d.%d.%d", v[0], v[1], v[2])
+	if p, ok := ParseVersion(out); ok {
+		v = fmt.Sprintf("%d.%d.%d", p[0], p[1], p[2])
+		verMu.Lock()
+		if len(verCache) > 16 {
+			verCache = map[string]string{}
+		}
+		verCache[key] = v
+		verMu.Unlock()
 	}
-	return ""
+	return v
 }
+
+var (
+	verMu    sync.Mutex
+	verCache = map[string]string{} // path|size|mtime -> version
+)
 
 var mockMain, mockPrev = "26.10.31", ""
 
@@ -298,11 +321,11 @@ func Start(tag, current string, setEngine SetEngine) error {
 var errRolledBack = errors.New("rolled back")
 
 func freeMB(dir string) int64 {
-	var st syscall.Statfs_t
-	if syscall.Statfs(dir, &st) != nil {
+	total, free := env.DiskKB(dir)
+	if total == 0 {
 		return -1
 	}
-	return int64(st.Bavail) * int64(st.Bsize) >> 20
+	return free >> 10
 }
 
 func install(tag, current string, setEngine SetEngine) error {

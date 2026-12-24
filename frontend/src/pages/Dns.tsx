@@ -4,14 +4,15 @@ import { post, usePoll } from '../api';
 import { onRefresh } from '../app';
 import { L, ago, lang, num } from '../i18n';
 import { Badge, Btn, Card, CardHead, Field, PageHead, Setting, Skeleton, Toggle, run, toast } from '../ui';
+import { Mark } from '../icons';
 
 interface Provider { id: string; name: string; nameFa: string; servers: string[] | null; doh?: string; domestic: boolean; paid?: boolean; note?: string; noteFa?: string }
 interface DnsResult { id: string; ok: boolean; ms: number; server?: string; bypass?: boolean; error?: string }
 interface DnsCfg { provider: string; custom: string; mode: string; blockAds: boolean; blockMalware?: boolean; logSites: boolean; clientDns?: boolean }
-interface DnsResp { config: DnsCfg; providers: Provider[]; tunnel: boolean; isp: string[] | null; lockWan: boolean; listUpdated?: number }
+interface DnsResp { config: DnsCfg; providers: Provider[]; tunnel: boolean; isp: string[] | null; ispIgnored?: string[] | null; lockWan: boolean; listUpdated?: number }
 
 export function Dns() {
-  const { data, reload } = usePoll<DnsResp>('/dns', 10000);
+  const { data, error, reload } = usePoll<DnsResp>('/dns', 10000);
   const [custom, setCustom] = useState<string | null>(null);
   const [tests, setTests] = useState<Record<string, DnsResult> | null>(null);
   const [busy, setBusy] = useState<'' | 'test' | 'list'>('');
@@ -29,7 +30,7 @@ export function Dns() {
   };
   lang.value;
   useEffect(() => onRefresh(reload), [reload]);
-  if (!data) return <Skeleton h={400} />;
+  if (!data) return <Card><Skeleton h={400} error={error} retry={reload} /></Card>;
   const c = data.config;
   const save = async (p: Partial<DnsCfg>) => {
     await run(() => post('/dns', { ...c, ...p }), L('ذخیره شد', 'Saved'));
@@ -38,7 +39,7 @@ export function Dns() {
   const chosen = data.providers.find((p) => p.id === c.provider);
   return (
     <div class="stack">
-      <PageHead title={L('DNS و امنیت', 'DNS & security')} sub={L('انتخاب DNS، رمزنگاری آن و مسدودسازی تبلیغات', 'Choose your DNS, encrypt it and block ads')} />
+      <PageHead art="dns" title={L('DNS و امنیت', 'DNS & security')} sub={L('انتخاب DNS، رمزنگاری آن و مسدودسازی تبلیغات', 'Choose your DNS, encrypt it and block ads')} />
       {(() => {
         const domestic = !!chosen && chosen.domestic && chosen.id !== 'isp';
         const name = (p?: Provider) => p ? (lang.value === 'fa' ? p.nameFa : p.name) : L('دلخواه', 'Custom');
@@ -71,6 +72,11 @@ export function Dns() {
                 title={(lang.value === 'fa' ? p.noteFa : p.note) || undefined}>
                 <div class="provider-name">{lang.value === 'fa' ? p.nameFa : p.name}</div>
                 <div class="provider-ips">{p.id === 'isp' ? (data.isp || []).join(' ') || '—' : (p.servers || []).join(' ')}</div>
+                {p.id === 'isp' && (data.ispIgnored || []).length > 0 && (
+                  <div class="tiny faint" title={L('مودم این DNS خارجی را هم داده بود. نام سایت‌های ایرانی را درست پیدا نمی‌کند، پس استفاده نمی‌شود.', 'The modem also offered this foreign DNS. It gets Iranian names wrong, so it is not used.')}>
+                    {L('کنار گذاشته شد: ', 'Not used: ')}<span class="mono">{data.ispIgnored!.join(' ')}</span>
+                  </div>
+                )}
                 {p.domestic && p.id !== 'isp' && <div class="tiny faint">{L('ضدتحریم', 'anti-sanction')}{p.paid && <> · {L('پولی', 'paid')}</>}</div>}
                 {(p.noteFa || p.note) && <div class="tiny" style="color:var(--warn);margin-top:2px">{lang.value === 'fa' ? p.noteFa : p.note}</div>}
                 {tests?.[p.id] && <ProviderResult r={tests[p.id]} />}
@@ -148,7 +154,7 @@ export function Dns() {
       <Card>
         <CardHead icon={<EyeOff size={20} />} tone="info" title={L('حریم خصوصی', 'Privacy')} />
         <div class="card-body" style="padding-block:0">
-          <Setting title={L('ثبت سایت‌های بازشده', 'Log visited sites')} desc={<>{L('به‌طور پیش‌فرض خاموش است و فقط در حافظهٔ موقت می‌ماند. فهرست سایت‌های هر دستگاه در ', 'Off by default and kept in RAM only. Each device’s sites are on the ')}<a href="#/devices">{L('صفحهٔ دستگاه‌ها', 'Devices page')}</a>{L(' است.', '.')}</>}>
+          <Setting title={L('ثبت سایت‌های بازشده', 'Log visited sites')} desc={<>{L('به‌طور پیش‌فرض خاموش است و فقط در حافظهٔ موقت می‌ماند. فهرست سایت‌های هر دستگاه در ', 'Off by default and kept in RAM only. Each device’s sites are on the ')}<a class="link-inline" href="#/devices">{L('صفحهٔ دستگاه‌ها', 'Devices page')}</a>{L(' است.', '.')}</>}>
             <Toggle on={c.logSites} onChange={(v) => save({ logSites: v })} />
           </Setting>
         </div>
@@ -158,10 +164,10 @@ export function Dns() {
 }
 
 function ProviderResult({ r }: { r: DnsResult }) {
-  if (!r.ok) return <div class="tiny" style="color:var(--danger-strong);margin-top:4px">✗ {L('جواب نمی‌دهد', 'no answer')}</div>;
+  if (!r.ok) return <div class="tiny mark-line" style="color:var(--danger-strong);margin-top:4px"><Mark ok={false} size={14} />{L('جواب نمی‌دهد', 'no answer')}</div>;
   return (
     <div class="tiny" style="margin-top:4px">
-      <span style="color:var(--ok)">✓ <bdi>{num(r.ms)} ms</bdi></span>
+      <span class="mark-line" style="color:var(--ok)"><Mark ok size={14} /><bdi>{num(r.ms)} ms</bdi></span>
       {r.bypass !== undefined && (r.bypass
         ? <span style="color:var(--ok)"> · {L('ضدتحریم کار می‌کند', 'anti-sanction works')}</span>
         : <span style="color:var(--warn)"> · {L('ضدتحریم کار نکرد', 'anti-sanction failed')}</span>)}

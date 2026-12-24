@@ -68,6 +68,8 @@ type Uplink struct {
 	Connected  bool   `json:"connected"`
 	Signal     int    `json:"signal"`
 	IP         string `json:"ip"`
+	Gateway    string `json:"gateway,omitempty"`
+	Radio      string `json:"-"`
 	Error      string `json:"error,omitempty"`
 }
 
@@ -206,7 +208,7 @@ func UplinkStatusSlot(slot int) Uplink {
 	if m["wireless."+si.Section] != "wifi-iface" || m[p+"disabled"] == "1" {
 		return u
 	}
-	u.Configured, u.SSID = true, m[p+"ssid"]
+	u.Configured, u.SSID, u.Radio = true, m[p+"ssid"], m[p+"device"]
 	if st, err := Get(); err == nil {
 		for _, b := range st.Bands {
 			if b.Radio == m[p+"device"] {
@@ -230,10 +232,20 @@ func UplinkStatusSlot(slot int) Uplink {
 			IPv4 []struct {
 				Address string `json:"address"`
 			} `json:"ipv4-address"`
+			Route []struct {
+				Target  string `json:"target"`
+				Mask    int    `json:"mask"`
+				Nexthop string `json:"nexthop"`
+			} `json:"route"`
 		}
 		json.Unmarshal([]byte(st), &s)
 		if s.Up && len(s.IPv4) > 0 {
 			u.IP = s.IPv4[0].Address
+			for _, r := range s.Route {
+				if r.Target == "0.0.0.0" && r.Mask == 0 && r.Nexthop != "" {
+					u.Gateway = r.Nexthop
+				}
+			}
 		}
 	}
 	return u
@@ -330,6 +342,39 @@ func ConnectUplinkSlot(slot int, n Network, key string) error {
 	return err
 }
 
+// RenewUplink restarts the uplink's network interface (a new DHCP lease)
+// without touching the radio.
+func RenewUplink(slot int) {
+	if si, err := slotOf(slot); err == nil && !env.Mock {
+		env.Run(20*time.Second, "/sbin/ifup", si.Net)
+	}
+}
+
+// RestartRadio takes one radio down and up again. A Wi-Fi client that lost
+// its modem can stay stuck (no association, or associated with no traffic)
+// until the radio is reset; the router's own access points on that radio
+// drop for a few seconds with it.
+func RestartRadio(radio string) {
+	if radio == "" || env.Mock {
+		return
+	}
+	restartRadioFn(radio)
+}
+
+// SSIDVisible reports whether a network with this name is in range.
+func SSIDVisible(ssid string) bool {
+	list, err := ScanNetworks()
+	if err != nil {
+		return true // can't tell: assume it is there
+	}
+	for _, n := range list {
+		if n.SSID == ssid {
+			return true
+		}
+	}
+	return false
+}
+
 func DisconnectUplink() error { return DisconnectUplinkSlot(1) }
 
 func DisconnectUplinkSlot(slot int) error {
@@ -357,8 +402,9 @@ func wanZone() string {
 		return ""
 	}
 	for k, v := range m {
-		if strings.HasSuffix(k, ".name") && v == "wan" {
-			return strings.TrimSuffix(k, ".name")
+		// Rules and redirects have names too: only a zone section counts.
+		if sec := strings.TrimSuffix(k, ".name"); sec != k && v == "wan" && m[sec] == "zone" {
+			return sec
 		}
 	}
 	return ""
@@ -391,6 +437,11 @@ func RadioUplink(radio string) string {
 	if err != nil {
 		return ""
 	}
+	return radioUplinkIn(m, radio)
+}
+
+// radioUplinkIn is RadioUplink on an already read wireless config.
+func radioUplinkIn(m map[string]string, radio string) string {
 	for _, si := range slots {
 		p := "wireless." + si.Section + "."
 		if m["wireless."+si.Section] == "wifi-iface" && m[p+"disabled"] != "1" && m[p+"device"] == radio {

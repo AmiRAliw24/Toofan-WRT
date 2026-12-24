@@ -24,7 +24,7 @@ export function LedCard() {
       } catch {}
     };
     load();
-    const t = setInterval(load, 1000);
+    const t = setInterval(() => { if (!document.hidden) load(); }, 1000);
     return () => { alive = false; clearInterval(t); };
   }, []);
   if (!d || !f) return null;

@@ -2,7 +2,8 @@ import { useEffect, useState } from 'preact/hooks';
 import { AlertTriangle, CheckCircle2, Cpu, ExternalLink, PackageCheck, RefreshCw, ShieldCheck, XCircle } from 'lucide-preact';
 import { get, post, usePoll } from '../api';
 import { L, ago, bytes, num } from '../i18n';
-import { Badge, Btn, Card, CardHead, Meter, Setting, Skeleton, Toggle, confirmDialog, run, toast } from '../ui';
+import { Badge, Btn, Card, CardHead, Meter, Setting, Skeleton, Toggle, confirmDialog, press, run, toast } from '../ui';
+import { Flow, Mark } from '../icons';
 
 interface Board { model: string; boardName: string; version: string; revision: string; target: string; compat: string; pm: string }
 interface Option { version: string; series: string; current: boolean; allowed: boolean; reason?: string; stable: boolean; pm: string; notes: string; changes: boolean }
@@ -56,7 +57,7 @@ async function waitForReturn(onTick: (s: string) => void): Promise<boolean> {
 
 /** FirmwareCard: upgrade OpenWrt itself (official releases for this board). */
 export function FirmwareCard() {
-  const { data, reload } = usePoll<FwResp>('/firmware', 0);
+  const { data, error, reload } = usePoll<FwResp>('/firmware', 0);
   const [pick, setPick] = useState('');
   const [custom, setCustom] = useState(true);
   const [flashing, setFlashing] = useState<string | null>(null);
@@ -77,7 +78,7 @@ export function FirmwareCard() {
     if (best) setPick(best.version);
   }, [data?.options]);
 
-  if (!data) return <Card><Skeleton h={220} /></Card>;
+  if (!data) return <Card><Skeleton h={220} error={error} retry={reload} /></Card>;
   const b = data.board, j = data.job;
   const opts = data.options || [];
   const chosen = opts.find((o) => o.version === pick);
@@ -131,7 +132,7 @@ export function FirmwareCard() {
           <div class={'callout small ' + (data.last.healed ? 'ok' : 'info')}>
             {data.last.healed ? <CheckCircle2 size={18} /> : <RefreshCw size={18} />}
             <div>
-              <b>{L('آخرین ارتقا: ', 'Last upgrade: ')}<span class="mono">{data.last.from} → {data.last.to}</span></b> · {ago(data.last.at)}
+              <b>{L('آخرین ارتقا: ', 'Last upgrade: ')}<span class="mono flow-line">{data.last.from} <Flow size={12} /> {data.last.to}</span></b> · {ago(data.last.at)}
               {!data.last.healed && data.heal.state !== 'failed' && <div>{L('در حال تکمیل: نصب بسته‌های لازم پنل روی فرم‌ور جدید…', 'Finishing: installing the panel’s packages on the new firmware…')}</div>}
             </div>
           </div>
@@ -151,10 +152,11 @@ export function FirmwareCard() {
             <Btn sm style="margin-top:8px" onClick={reload}><RefreshCw size={15} />{L('دوباره', 'Retry')}</Btn>
           </div></div>
         ) : (
-          <div class="fw-list">
+          <div class="fw-list" role="radiogroup" aria-label={L('نسخهٔ فریمور', 'Firmware version')}>
             {opts.map((o) => (
-              <div role="button" tabIndex={o.allowed ? 0 : -1} class={'fw-opt' + (pick === o.version ? ' on' : '') + (o.allowed ? '' : ' off')}
-                onClick={() => { if (o.allowed && !busy(j.state) && j.state !== 'flashing') setPick(o.version); }}>
+              <div class={'fw-opt' + (pick === o.version ? ' on' : '') + (o.allowed ? '' : ' off')}
+                {...press(() => { if (o.allowed && !busy(j.state) && j.state !== 'flashing') setPick(o.version); }, 'radio', pick === o.version)}
+                aria-disabled={!o.allowed} tabIndex={o.allowed ? 0 : -1}>
                 <div class="row" style="gap:6px;justify-content:space-between">
                   <b class="mono">OpenWrt {o.version}</b>
                   <span class="row" style="gap:4px">
@@ -165,7 +167,7 @@ export function FirmwareCard() {
                 </div>
                 <div class="tiny muted">
                   {o.allowed ? (o.changes ? L('نسخهٔ اصلی بعدی (تغییرات بیشتر)', 'Next major release (bigger change)') : L('رفع اشکال و امنیت همین نسخه', 'Bug and security fixes for your release')) : reasonText(o)}
-                  {' · '}<a href={o.notes} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>{L('یادداشت انتشار', 'Release notes')} <ExternalLink size={11} /></a>
+                  {' · '}<a class="link-inline" href={o.notes} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>{L('یادداشت انتشار', 'Release notes')} <ExternalLink size={11} /></a>
                 </div>
               </div>
             ))}
@@ -209,7 +211,7 @@ export function FirmwareCard() {
             <div>{j.custom ? L('فرم‌ور اختصاصی همراه بسته‌های پنل', 'Custom firmware with the panel’s packages') : L('فرم‌ور رسمی (بسته‌های پنل بعد از ارتقا نصب می‌شوند)', 'Official firmware (the panel’s packages are installed after the upgrade)')}
               {' · '}{bytes(j.size)}</div>
             {j.fallback && <div class="tiny">{L('ساخت اختصاصی نشد: ', 'Custom build failed: ')}<span class="mono">{j.fallback}</span></div>}
-            <div class="tiny">✓ SHA-256 <span class="mono">{j.sha256?.slice(0, 16)}…</span> ✓ sysupgrade -T ✓ {L('حافظه', 'memory')} ({L('پشتیبان پنل', 'panel backup')} {bytes(j.kitSize)})</div>
+            <div class="tiny checks"><span class="mark-line"><Mark ok size={14} />SHA-256 <span class="mono">{j.sha256?.slice(0, 16)}…</span></span><span class="mark-line"><Mark ok size={14} />sysupgrade -T</span><span class="mark-line"><Mark ok size={14} />{L('حافظه', 'memory')} ({L('پشتیبان پنل', 'panel backup')} {bytes(j.kitSize)})</span></div>
           </div></div>
         )}
 

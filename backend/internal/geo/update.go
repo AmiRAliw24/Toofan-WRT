@@ -138,6 +138,13 @@ func update() (Meta, error) {
 		return Meta{}, err
 	}
 	m := Meta{Source: Source, Files: map[string]FileMeta{}}
+	ok := false
+	// A failure part way must not leave a half-done download on flash.
+	defer func() {
+		if !ok {
+			cleanupNew()
+		}
+	}()
 	for _, f := range geoFiles {
 		name := f
 		setJob(func(j *Job) { j.Stage, j.Done, j.Total = "download "+name, 0, 0 })
@@ -184,6 +191,7 @@ func update() (Meta, error) {
 			return m, err
 		}
 	}
+	ok = true
 	m.UpdatedAt = time.Now().Unix()
 	b, _ := json.MarshalIndent(m, "", "  ")
 	os.WriteFile(metaPath(), b, 0o644)
@@ -198,11 +206,15 @@ func cleanupNew() {
 
 // Rollback restores the files from before the last update.
 func Rollback() error {
+	// Both or neither: a geosite from one release with a geoip from another
+	// is not what the user had.
 	for _, f := range geoFiles {
-		cur := filepath.Join(Dir, f)
-		if _, err := os.Stat(cur + ".prev"); err != nil {
+		if _, err := os.Stat(filepath.Join(Dir, f) + ".prev"); err != nil {
 			return errors.New("no previous geo files")
 		}
+	}
+	for _, f := range geoFiles {
+		cur := filepath.Join(Dir, f)
 		if err := os.Rename(cur+".prev", cur); err != nil {
 			return err
 		}

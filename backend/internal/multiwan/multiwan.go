@@ -186,12 +186,19 @@ func (m *Manager) Run() {
 		m.mockRun()
 		return
 	}
-	t := time.NewTicker(10 * time.Second)
-	defer t.Stop()
 	for {
 		m.tick()
+		// Probing matters while aggregation spreads traffic; otherwise the
+		// links are only shown on the page, and a slower pace saves the
+		// router a few ping processes every few seconds.
+		m.mu.Lock()
+		every := 10 * time.Second
+		if !m.enabled {
+			every = 30 * time.Second
+		}
+		m.mu.Unlock()
 		select {
-		case <-t.C:
+		case <-time.After(every):
 		case <-m.kick:
 		}
 	}
@@ -227,20 +234,31 @@ func (m *Manager) tick() {
 		ok      bool
 	}
 	res := map[string]obs{}
+	var resMu sync.Mutex
+	var wg sync.WaitGroup
+	// The links are probed at once: a dead link's pings time out one target
+	// after another, which used to hold up the healthy links' check.
 	for _, c := range Candidates {
-		st, ok := readIface(c.Name)
-		o := obs{}
-		if ok && st.Up && st.L3Device != "" && len(st.IPv4) > 0 {
-			o.up, o.dev, o.ip = true, st.L3Device, st.IPv4[0].Address
-			for _, r := range st.Route {
-				if r.Target == "0.0.0.0" {
-					o.gw = r.Nexthop
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			st, ok := readIface(name)
+			o := obs{}
+			if ok && st.Up && st.L3Device != "" && len(st.IPv4) > 0 {
+				o.up, o.dev, o.ip = true, st.L3Device, st.IPv4[0].Address
+				for _, r := range st.Route {
+					if r.Target == "0.0.0.0" {
+						o.gw = r.Nexthop
+					}
 				}
+				o.rtt, o.ok = probe(o.dev)
 			}
-			o.rtt, o.ok = probe(o.dev)
-		}
-		res[c.Name] = o
+			resMu.Lock()
+			res[name] = o
+			resMu.Unlock()
+		}(c.Name)
 	}
+	wg.Wait()
 
 	m.mu.Lock()
 	now := time.Now()

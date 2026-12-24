@@ -1,24 +1,141 @@
 import { signal } from '@preact/signals';
 import type { ComponentChildren, JSX } from 'preact';
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { createContext } from 'preact';
+import { createPortal } from 'preact/compat';
 import { Eye, EyeOff, X } from 'lucide-preact';
 import { L, lang, num, dateLocale } from './i18n';
+import { EmptyArt, Mark } from './icons';
+import { PageArt } from './pageart';
+import { errText } from './errors';
 
 // ---- toasts ----
-interface Toast { id: number; text: string; error?: boolean }
+interface Toast { id: number; text: string; error?: boolean; out?: boolean }
 const toasts = signal<Toast[]>([]);
 let toastId = 0;
 export function toast(text: string, error = false) {
   const id = ++toastId;
-  toasts.value = [...toasts.value, { id, text, error }];
-  setTimeout(() => (toasts.value = toasts.value.filter((t) => t.id !== id)), error ? 5000 : 2800);
+  // At most three at once: a burst of errors must not cover the page.
+  toasts.value = [...toasts.value.slice(-2), { id, text, error }];
+  const life = error ? 5000 : 2800;
+  setTimeout(() => (toasts.value = toasts.value.map((t) => (t.id === id ? { ...t, out: true } : t))), life);
+  setTimeout(() => (toasts.value = toasts.value.filter((t) => t.id !== id)), life + 220);
 }
 export function Toasts() {
   return (
     <div class="toasts" role="status" aria-live="polite">
       {toasts.value.map((t) => (
-        <div key={t.id} class={'toast' + (t.error ? ' error' : '')}>{t.text}</div>
+        <div key={t.id} class={'toast' + (t.error ? ' error' : '') + (t.out ? ' out' : '')}>
+          <Mark ok={!t.error} size={18} />
+          <span>{t.text}</span>
+        </div>
       ))}
+    </div>
+  );
+}
+
+// ---- motion ----
+const reduceMotion = typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : null;
+export const prefersReducedMotion = () => !!reduceMotion?.matches;
+
+/**
+ * Tween shows a number that glides to each new value instead of jumping.
+ * It writes the text node directly on every frame, so a page full of
+ * moving numbers never re-renders a component tree.
+ */
+export function Tween(p: { value: number; format: (v: number) => string; ms?: number; class?: string }) {
+  const el = useRef<HTMLSpanElement>(null);
+  const shown = useRef(p.value);
+  const fmt = useRef(p.format);
+  fmt.current = p.format;
+  useLayoutEffect(() => {
+    const node = el.current;
+    if (!node) return;
+    const from = shown.current;
+    const to = Number.isFinite(p.value) ? p.value : 0;
+    if (from === to || prefersReducedMotion() || document.hidden || !Number.isFinite(from)) {
+      shown.current = to;
+      node.textContent = fmt.current(to);
+      return;
+    }
+    const dur = p.ms ?? 700;
+    const t0 = performance.now();
+    let raf = 0;
+    let wrote = 0;
+    const step = (now: number) => {
+      const k = Math.min(1, (now - t0) / dur);
+      // New text means a new layout of the page: about 20 a second looks
+      // the same as 60 and costs a third.
+      if (k < 1 && now - wrote < 48) { raf = requestAnimationFrame(step); return; }
+      wrote = now;
+      const e = 1 - Math.pow(1 - k, 3); // ease-out cubic
+      shown.current = from + (to - from) * e;
+      const t = fmt.current(shown.current);
+      if (node.textContent !== t) node.textContent = t;
+      if (k < 1) raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [p.value]);
+  return <span ref={el} class={p.class}>{p.format(shown.current)}</span>;
+}
+
+/**
+ * Spark draws live series as smooth areas. Each new sample slides the
+ * chart one step to the left over the sampling period (a transform, so
+ * the compositor does the work), which reads as one continuous stream.
+ */
+export function Spark(p: {
+  series: { values: number[]; color: string; fill?: boolean }[];
+  height?: number;
+  periodMs?: number;
+  max?: number;
+  label?: string;
+}) {
+  const h = p.height || 64;
+  const w = 300;
+  const n = Math.max(2, ...p.series.map((s) => s.values.length));
+  const step = w / Math.max(1, n - 2);
+  const max = p.max ?? Math.max(1, ...p.series.flatMap((s) => s.values)) * 1.15;
+  const wrap = useRef<HTMLDivElement>(null);
+  const last = p.series[0]?.values.length || 0;
+  useLayoutEffect(() => {
+    const el = wrap.current;
+    if (!el || prefersReducedMotion() || last < 3) return;
+    // Start one step to the right, then glide into place.
+    el.style.transition = 'none';
+    el.style.transform = `translateX(${(step / w) * 100}%)`;
+    el.getBoundingClientRect();
+    el.style.transition = `transform ${p.periodMs || 2000}ms linear`;
+    el.style.transform = 'translateX(0)';
+  }, [last]);
+  const path = (vals: number[], area: boolean) => {
+    if (vals.length === 0) return '';
+    const off = n - vals.length;
+    const pts = vals.map((v, i) => [(i + off - 1) * step, h - 2 - (Math.max(0, v) / max) * (h - 6)] as const);
+    let d = `M${pts[0][0]},${pts[0][1]}`;
+    for (let i = 1; i < pts.length; i++) {
+      const [x0, y0] = pts[i - 1];
+      const [x1, y1] = pts[i];
+      const cx = (x0 + x1) / 2;
+      d += `C${cx},${y0} ${cx},${y1} ${x1},${y1}`;
+    }
+    if (area) d += `L${pts[pts.length - 1][0]},${h}L${pts[0][0]},${h}Z`;
+    return d;
+  };
+  return (
+    <div class="spark" style={{ height: h + 'px' }} role="img" aria-label={p.label}>
+      {last < 3 && h > 40 && <div class="spark-wait"><span dir="auto">{L('در حال دریافت داده…', 'Collecting data…')}</span></div>}
+      <div class="spark-inner" ref={wrap}>
+        <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" width="100%" height={h} aria-hidden="true">
+          {p.series.map((s) => (
+            <g>
+              {s.fill !== false && <path d={path(s.values, true)} fill={s.color} opacity="0.14" />}
+              <path d={path(s.values, false)} fill="none" stroke={s.color} stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round" />
+            </g>
+          ))}
+        </svg>
+      </div>
     </div>
   );
 }
@@ -37,9 +154,25 @@ export async function run<T>(fn: () => Promise<T>, ok?: string, mapErr?: (msg: s
       return undefined;
     }
     const msg = e?.message || L('خطا', 'Error');
-    toast(mapErr ? mapErr(msg) : msg, true);
+    toast(mapErr ? mapErr(msg) : errText(msg), true);
     return undefined;
   }
+}
+
+/**
+ * press makes a non-button element (a list row) act like one: focusable,
+ * and Enter / Space run it. Keys pressed inside nested controls are left
+ * to those controls.
+ */
+export function press(fn: () => void, role: 'button' | 'radio' = 'button', checked?: boolean) {
+  return {
+    role, tabIndex: 0, onClick: fn,
+    'aria-checked': role === 'radio' ? !!checked : undefined,
+    onKeyDown: (e: KeyboardEvent) => {
+      if (e.target !== e.currentTarget) return;
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fn(); }
+    },
+  };
 }
 
 // ---- layout primitives ----
@@ -66,7 +199,7 @@ export function CardHead(p: {
   );
 }
 
-export function PageHead(p: { title: string; sub?: string; action?: ComponentChildren }) {
+export function PageHead(p: { title: string; sub?: string; art?: string; action?: ComponentChildren }) {
   return (
     <div class="page-head row between wrap">
       <div>
@@ -74,17 +207,24 @@ export function PageHead(p: { title: string; sub?: string; action?: ComponentChi
         {p.sub && <p class="page-sub">{p.sub}</p>}
       </div>
       {p.action}
+      {p.art && <PageArt of={p.art} />}
     </div>
   );
 }
 
+// A setting row names the switch inside it: without this every toggle was
+// announced as just "switch".
+const SettingTitle = createContext<string | undefined>(undefined);
+
 export function Toggle(p: { on: boolean; onChange: (v: boolean) => void; disabled?: boolean; label?: string }) {
+  const titleId = useContext(SettingTitle);
   return (
     <button
       type="button"
       role="switch"
       aria-checked={p.on}
       aria-label={p.label}
+      aria-labelledby={p.label ? undefined : titleId}
       class={'toggle' + (p.on ? ' on' : '')}
       disabled={p.disabled}
       onClick={() => p.onChange(!p.on)}
@@ -96,13 +236,14 @@ export function Toggle(p: { on: boolean; onChange: (v: boolean) => void; disable
 }
 
 export function Setting(p: { title: ComponentChildren; desc?: ComponentChildren; children: ComponentChildren }) {
+  const id = useId();
   return (
     <div class="setting">
       <div class="grow">
-        <div class="setting-title">{p.title}</div>
-        {p.desc && <div class="setting-desc">{p.desc}</div>}
+        <div class="setting-title" id={id + 't'}>{p.title}</div>
+        {p.desc && <div class="setting-desc" id={id + 'd'}>{p.desc}</div>}
       </div>
-      {p.children}
+      <SettingTitle.Provider value={id + 't'}>{p.children}</SettingTitle.Provider>
     </div>
   );
 }
@@ -116,12 +257,52 @@ export function Btn(
   },
 ) {
   const { kind, sm, icon, busy, children, class: cls, disabled, ...rest } = p;
-  const c = ['btn', kind, sm && 'sm', icon && 'icon', cls].filter(Boolean).join(' ');
+  const c = ['btn', kind, sm && 'sm', icon && 'icon', busy && 'busy', cls].filter(Boolean).join(' ');
+  // While busy the label stays (hidden) so the button keeps its size and
+  // the row around it doesn't jump; the spinner sits on top.
   return (
-    <button type="button" class={c} disabled={disabled || busy} {...rest}>
-      {busy ? <span class="spinner" /> : children}
+    <button type="button" class={c} disabled={disabled || busy} aria-busy={busy || undefined} {...rest}>
+      {busy ? <><span class="btn-label">{children}</span><span class="spinner btn-spin" aria-hidden="true" /></> : children}
     </button>
   );
+}
+
+/**
+ * useGlider moves one highlight under the active item of a tab strip or
+ * segmented control, so switching slides it across instead of blinking.
+ * It is measured from the DOM (any label length, either direction) and
+ * re-measured when the strip resizes or the language changes.
+ */
+function useGlider(dep: unknown) {
+  const box = useRef<HTMLDivElement>(null);
+  const [ready, setReady] = useState(false);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const place = () => {
+      const a = el.querySelector<HTMLElement>(':scope > .active, :scope > [aria-selected="true"]');
+      if (!a) { el.style.setProperty('--gw', '0px'); return; }
+      el.style.setProperty('--gx', a.offsetLeft + 'px');
+      el.style.setProperty('--gy', a.offsetTop + 'px');
+      el.style.setProperty('--gw', a.offsetWidth + 'px');
+      el.style.setProperty('--gh', a.offsetHeight + 'px');
+    };
+    place();
+    // On a phone the row scrolls: bring the chosen tab into the middle.
+    if (el.scrollWidth > el.clientWidth + 1) {
+      const a = el.querySelector<HTMLElement>(':scope > .active');
+      if (a) {
+        const b = el.getBoundingClientRect(), r = a.getBoundingClientRect();
+        el.scrollBy({ left: r.left + r.width / 2 - (b.left + b.width / 2), behavior: ready && !prefersReducedMotion() ? 'smooth' : 'auto' });
+      }
+    }
+    if (!ready) requestAnimationFrame(() => setReady(true));
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(place) : null;
+    ro?.observe(el);
+    el.querySelectorAll(':scope > button').forEach((b) => ro?.observe(b));
+    return () => ro?.disconnect();
+  }, [dep, lang.value]);
+  return { box, cls: ' glides' + (ready ? ' glide-on' : '') };
 }
 
 export function Tabs<T extends string>(p: {
@@ -129,8 +310,10 @@ export function Tabs<T extends string>(p: {
   onChange: (v: T) => void;
   items: { id: T; label: string; icon?: ComponentChildren }[];
 }) {
+  const g = useGlider(p.value);
   return (
-    <div class="tabs" role="tablist">
+    <div class={'tabs' + g.cls} role="tablist" ref={g.box}>
+      <span class="glider" aria-hidden="true" />
       {p.items.map((it) => (
         <button
           key={it.id}
@@ -148,10 +331,12 @@ export function Tabs<T extends string>(p: {
 }
 
 export function Seg<T extends string>(p: { value: T; onChange: (v: T) => void; items: { id: T; label: string }[] }) {
+  const g = useGlider(p.value);
   return (
-    <div class="seg">
+    <div class={'seg' + g.cls} ref={g.box}>
+      <span class="glider" aria-hidden="true" />
       {p.items.map((it) => (
-        <button key={it.id} class={p.value === it.id ? 'active' : ''} onClick={() => p.onChange(it.id)}>
+        <button key={it.id} type="button" class={p.value === it.id ? 'active' : ''} aria-pressed={p.value === it.id} onClick={() => p.onChange(it.id)}>
           {it.label}
         </button>
       ))}
@@ -167,25 +352,79 @@ export function Badge(p: { tone?: 'ok' | 'warn' | 'danger' | 'info' | 'violet'; 
   );
 }
 
-export function Modal(p: { title: ComponentChildren; onClose: () => void; children: ComponentChildren; foot?: ComponentChildren; wide?: boolean }) {
+/** How long a closing dialog animates before it leaves the DOM. */
+export const LEAVE_MS = 190;
+
+// Open dialogs, the newest last. Only that one listens to the keyboard, and
+// the page behind stays locked until the last one is gone.
+const layers: object[] = [];
+/** openLayer registers a dialog, drawer or palette; call close() when it goes. */
+export function openLayer() {
+  const me = {};
+  layers.push(me);
+  document.body.classList.add('modal-open');
+  return {
+    top: () => layers[layers.length - 1] === me,
+    close: () => {
+      const i = layers.indexOf(me);
+      if (i >= 0) layers.splice(i, 1);
+      if (!layers.length) document.body.classList.remove('modal-open');
+    },
+  };
+}
+
+export function Modal(p: { title: ComponentChildren; onClose: () => void; children: ComponentChildren; foot?: ComponentChildren; wide?: boolean; leaving?: boolean }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [out, setOut] = useState(false);
+  const onClose = useRef(p.onClose);
+  onClose.current = p.onClose;
+  // Escape, the backdrop and the X play the closing animation first.
+  const close = useRef(() => {});
+  close.current = () => {
+    if (out) return;
+    if (prefersReducedMotion()) return onClose.current();
+    setOut(true);
+    setTimeout(() => onClose.current(), LEAVE_MS);
+  };
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && p.onClose();
+    const prev = document.activeElement as HTMLElement | null;
+    const layer = openLayer();
+    const onKey = (e: KeyboardEvent) => {
+      if (!layer.top()) return;
+      if (e.key === 'Escape') close.current();
+      // Keep Tab inside the dialog.
+      if (e.key === 'Tab' && box.current) {
+        const f = box.current.querySelectorAll<HTMLElement>('button:not([disabled]),input:not([disabled]),select,textarea,a[href],[tabindex]:not([tabindex="-1"])');
+        if (!f.length) return;
+        const first = f[0], last = f[f.length - 1];
+        if (e.shiftKey && document.activeElement === first) { last.focus(); e.preventDefault(); }
+        else if (!e.shiftKey && document.activeElement === last) { first.focus(); e.preventDefault(); }
+      }
+    };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    box.current?.focus({ preventScroll: true });
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      layer.close();
+      prev?.focus?.({ preventScroll: true });
+    };
   }, []);
-  return (
-    <div class="overlay" onClick={(e) => e.target === e.currentTarget && p.onClose()}>
-      <div class="modal" role="dialog" aria-modal="true" style={p.wide ? 'max-width:720px' : undefined}>
+  // A portal on <body>: a transformed ancestor (the phone drawer) would
+  // otherwise trap the fixed overlay inside itself.
+  return createPortal(
+    <div class={'overlay' + (out || p.leaving ? ' leaving' : '')} onClick={(e) => e.target === e.currentTarget && close.current()}>
+      <div class="modal" role="dialog" aria-modal="true" tabIndex={-1} ref={box} style={p.wide ? 'max-width:720px' : undefined}>
         <div class="modal-head">
           <div class="card-title grow">{p.title}</div>
-          <Btn kind="ghost" sm icon onClick={p.onClose} aria-label={L('بستن', 'Close')}>
+          <Btn kind="ghost" sm icon onClick={() => close.current()} aria-label={L('بستن', 'Close')}>
             <X size={18} />
           </Btn>
         </div>
         <div class="modal-body">{p.children}</div>
         {p.foot && <div class="modal-foot">{p.foot}</div>}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -196,13 +435,18 @@ export function confirmDialog(text: string, danger = false): Promise<boolean> {
 }
 export function ConfirmHost() {
   const s = confirmState.value;
+  const [leaving, setLeaving] = useState(false);
   if (!s) return null;
   const close = (v: boolean) => {
+    if (leaving) return;
     s.resolve(v);
-    confirmState.value = null;
+    if (prefersReducedMotion()) { confirmState.value = null; return; }
+    setLeaving(true);
+    setTimeout(() => { confirmState.value = null; setLeaving(false); }, LEAVE_MS);
   };
   return (
     <Modal
+      leaving={leaving}
       title={L('مطمئن هستید؟', 'Are you sure?')}
       onClose={() => close(false)}
       foot={
@@ -219,12 +463,25 @@ export function ConfirmHost() {
   );
 }
 
+/** Field ties its label (and hint) to the first control inside it, so
+ * screen readers name the input and clicking the label focuses it. */
 export function Field(p: { label: string; hint?: ComponentChildren; children: ComponentChildren }) {
+  const id = useId();
+  const box = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const c = box.current?.querySelector<HTMLElement>('input:not([type=hidden]), select, textarea');
+    if (!c) return;
+    if (!c.id) c.id = id + 'c';
+    const lb = box.current!.querySelector('label');
+    if (lb) lb.htmlFor = c.id;
+    if (!c.hasAttribute('aria-label')) c.setAttribute('aria-labelledby', id + 'l');
+    if (p.hint) c.setAttribute('aria-describedby', id + 'h');
+  });
   return (
-    <div class="field">
-      <label>{p.label}</label>
+    <div class="field" ref={box}>
+      <label id={id + 'l'} htmlFor={id + 'c'}>{p.label}</label>
       {p.children}
-      {p.hint && <div class="hint">{p.hint}</div>}
+      {p.hint && <div class="hint" id={id + 'h'}>{p.hint}</div>}
     </div>
   );
 }
@@ -249,28 +506,38 @@ export function Password(p: { value: string; onInput: (v: string) => void; place
 }
 
 export function Spinner() {
-  return <span class="spinner" />;
+  return <span class="spinner" role="status" aria-label={L('در حال بارگذاری', 'Loading')} />;
 }
 
 export function Empty(p: { icon: ComponentChildren; text: string; children?: ComponentChildren }) {
   return (
     <div class="empty">
-      {p.icon}
-      <div>{p.text}</div>
+      <EmptyArt icon={p.icon} />
+      <div class="empty-text">{p.text}</div>
       {p.children}
     </div>
   );
 }
 
-export function Skeleton(p: { h?: number }) {
-  return <div class="skeleton" style={{ height: (p.h || 120) + 'px' }} />;
+/** Skeleton holds the place of loading content. With an error it says so and offers to try again. */
+export function Skeleton(p: { h?: number; error?: string | null; retry?: () => void }) {
+  if (p.error) {
+    return (
+      <div class="empty" role="alert">
+        <div class="empty-text">{L('اطلاعات از روتر گرفته نشد', 'Could not load this from the router')}</div>
+        <div class="tiny faint ltr">{p.error}</div>
+        {p.retry && <Btn sm style="margin-top:10px" onClick={p.retry}>{L('تلاش دوباره', 'Try again')}</Btn>}
+      </div>
+    );
+  }
+  return <div class="skeleton" aria-busy="true" style={{ height: (p.h || 120) + 'px' }} />;
 }
 
 export function Meter(p: { value: number; color?: string }) {
   const v = Math.max(0, Math.min(100, p.value));
   return (
-    <div class="meter">
-      <div style={{ width: v + '%', background: p.color }} />
+    <div class="meter" role="meter" aria-valuenow={Math.round(v)} aria-valuemin={0} aria-valuemax={100}>
+      <div style={{ transform: `scaleX(${v / 100})`, background: p.color }} />
     </div>
   );
 }
@@ -396,29 +663,34 @@ export function LineChart(p: { points: { t: number; v: number }[]; color?: strin
   );
 }
 
-/** Gauge is a half-circle meter for the speed test. */
-export function Gauge(p: { value: number; max: number; label: string; unit: string }) {
-  const r = 80;
-  const c = Math.PI * r;
-  const frac = Math.max(0, Math.min(1, p.value / p.max));
+/** Gauge: the speed test's dial. The needle swings to each new reading. */
+export function Gauge(p: { value: number; max: number; label: string; unit: string; color?: string }) {
+  const frac = Math.max(0, Math.min(1, (p.value || 0) / Math.max(1, p.max)));
+  // A 240 degree sweep around (120, 116).
+  const pt = (deg: number, r: number) => {
+    const a = ((deg - 90) * Math.PI) / 180;
+    return [120 + r * Math.cos(a), 116 + r * Math.sin(a)];
+  };
+  const [x0, y0] = pt(-120, 92), [x1, y1] = pt(120, 92);
+  const arc = `M${x0} ${y0}A92 92 0 1 1 ${x1} ${y1}`;
+  const N = 40;
   return (
-    <svg viewBox="0 0 200 120" width="220" height="132" role="img" aria-label={`${p.value} ${p.unit}`}>
-      <path d="M20 100 A80 80 0 0 1 180 100" fill="none" stroke="var(--bg-sunken)" stroke-width="14" stroke-linecap="round" />
-      <path
-        d="M20 100 A80 80 0 0 1 180 100"
-        fill="none"
-        stroke="var(--primary)"
-        stroke-width="14"
-        stroke-linecap="round"
-        stroke-dasharray={`${c * frac} ${c}`}
-        style="transition: stroke-dasharray .4s"
-      />
-      <text x="100" y="86" text-anchor="middle" font-size="30" font-weight="800" fill="var(--text)">
-        {num(p.value, p.value < 10 ? 1 : 0)}
-      </text>
-      <text x="100" y="108" text-anchor="middle" font-size="12" fill="var(--text-3)">
-        {p.unit} · {p.label}
-      </text>
+    <svg class="dial" viewBox="0 0 240 190" role="img" aria-label={`${p.label}: ${p.value} ${p.unit}`} style={{ '--dc': p.color || 'var(--primary)' } as any}>
+      <path class="dial-track" d={arc} fill="none" stroke-width="13" stroke-linecap="round" />
+      <path class="dial-val" d={arc} fill="none" stroke-width="13" stroke-linecap="round" pathLength="100" stroke-dasharray="100 200" style={{ strokeDashoffset: 100 - frac * 100, opacity: frac > 0.002 ? 1 : 0 }} />
+      {Array.from({ length: N + 1 }, (_, i) => {
+        const d = -120 + (240 * i) / N, big = i % 10 === 0;
+        const [a, b] = pt(d, 78), [c, e] = pt(d, big ? 68 : 73);
+        return <line key={i} class={'dial-tick' + (i / N <= frac && frac > 0 ? ' on' : '')} x1={a} y1={b} x2={c} y2={e} stroke-width={big ? 2.6 : 1.5} stroke-linecap="round" />;
+      })}
+      {[0, 1, 2, 3, 4].map((i) => {
+        const [x, y] = pt(-120 + 60 * i, 56);
+        return <text key={i} x={x} y={y + 4} text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--text-3)">{num(Math.round((p.max * i) / 4))}</text>;
+      })}
+      <g class="dial-needle" style={{ transform: `rotate(${-120 + 240 * frac}deg)` }}><path d="M116.500 116L119 48a1 1 0 0 1 2 0L123.500 116z" /></g>
+      <circle class="dial-hub" cx="120" cy="116" r="8" />
+      <text x="120" y="158" text-anchor="middle" font-size="32" font-weight="800" fill="var(--text)">{num(p.value, p.value < 10 ? 1 : 0)}</text>
+      <text x="120" y="177" text-anchor="middle" font-size="12" fill="var(--text-2)">{p.unit} · {p.label}</text>
     </svg>
   );
 }

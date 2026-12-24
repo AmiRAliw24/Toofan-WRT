@@ -33,13 +33,14 @@ func (s *Server) phase2Routes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/diag", s.diag)
 	api.HandleFunc("POST /api/diag/fix", s.diagFix)
 	api.HandleFunc("GET /api/incidents", s.incidents)
+	api.HandleFunc("GET /api/journal", s.journal)
 	api.HandleFunc("POST /api/security", s.security)
 }
 
 // ---- gaming ----
 
 func (s *Server) gamingGet(w http.ResponseWriter, r *http.Request) {
-	cfg := s.core.Store.Get()
+	cfg := s.core.Store.View()
 	natMu.Lock()
 	nat := lastNAT
 	natMu.Unlock()
@@ -124,7 +125,7 @@ var hexColor = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 func (s *Server) ledGet(w http.ResponseWriter, r *http.Request) {
 	mbps, src := s.core.SpeedEstimate()
 	writeJSON(w, map[string]any{
-		"config":    s.core.Store.Get().LED,
+		"config":    s.core.Store.View().LED,
 		"supported": s.core.LED.Supported(),
 		"current":   s.core.LED.Current(),
 		"speedMbps": mbps, "speedFrom": src,
@@ -212,6 +213,12 @@ func (s *Server) diagFix(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) incidents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, s.core.Incidents.List())
+}
+
+// journal: the watchdogs' events kept across reboots, with the system-log
+// lines saved when the Wi-Fi uplink dropped.
+func (s *Server) journal(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, s.core.Journal.Recent(300))
 }
 
 func (s *Server) security(w http.ResponseWriter, r *http.Request) {

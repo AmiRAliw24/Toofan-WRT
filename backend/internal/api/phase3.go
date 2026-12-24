@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -76,7 +77,47 @@ func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"manifest": m, "newer": m.Version != s.Version})
+	writeJSON(w, map[string]any{"manifest": m, "newer": newerVersion(m.Version, s.Version)})
+}
+
+// newerVersion reports whether a is a later release than b ("2.10.0" is
+// after "2.9.1"). Versions it can't read count as newer when they differ,
+// so a dev build can always be updated.
+func newerVersion(a, b string) bool {
+	pa, oka := versionParts(a)
+	pb, okb := versionParts(b)
+	if !oka || !okb {
+		return a != b
+	}
+	for i := 0; i < len(pa) || i < len(pb); i++ {
+		x, y := 0, 0
+		if i < len(pa) {
+			x = pa[i]
+		}
+		if i < len(pb) {
+			y = pb[i]
+		}
+		if x != y {
+			return x > y
+		}
+	}
+	return false
+}
+
+func versionParts(v string) ([]int, bool) {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	if v == "" {
+		return nil, false
+	}
+	var out []int
+	for _, p := range strings.Split(v, ".") {
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return nil, false
+		}
+		out = append(out, n)
+	}
+	return out, true
 }
 
 func (s *Server) updateInstall(w http.ResponseWriter, r *http.Request) {
@@ -91,6 +132,7 @@ func (s *Server) updateInstall(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	u.Begin(m) // before the answer: the page asks for the status at once
 	go u.Install(m)
 	writeJSON(w, map[string]any{"ok": true, "version": m.Version})
 }
@@ -143,7 +185,7 @@ func (s *Server) updateUpload(w http.ResponseWriter, r *http.Request) {
 const DefaultUpdateURL = "https://github.com/AmiRAliw24/Toofan-WRT/releases/latest/download/manifest.json"
 
 func (s *Server) updateURL() string {
-	if u := s.core.Store.Get().UpdateURL; u != "" {
+	if u := s.core.Store.View().UpdateURL; u != "" {
 		return u
 	}
 	return DefaultUpdateURL
@@ -186,6 +228,7 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := env.Run(60*time.Second, "sysupgrade", "-r", path); err != nil {
+		os.Remove(path) // /tmp is RAM
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -200,10 +243,10 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 // schedules...). It contains server credentials, like the router backup.
 func (s *Server) exportSettings(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Disposition", "attachment; filename=\"toofanwrt-settings-"+time.Now().Format("2006-01-02")+".json\"")
+	w.Header().Set("Content-Disposition", "attachment; filename=\"toofanwrt-settings-"+env.Now().Format("2006-01-02")+".json\"")
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
-	enc.Encode(s.core.Store.Get())
+	enc.Encode(s.core.Store.View())
 }
 
 func (s *Server) importSettings(w http.ResponseWriter, r *http.Request) {
@@ -336,7 +379,7 @@ func (s *Server) uplinkDisconnect(w http.ResponseWriter, r *http.Request) {
 func (s *Server) balanceGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"status":   s.core.Balance.Status(),
-		"settings": s.core.Store.Get().Balance,
+		"settings": s.core.Store.View().Balance,
 		"uplinks":  []wifi.Uplink{wifi.UplinkStatusSlot(1), wifi.UplinkStatusSlot(2)},
 	})
 }
@@ -373,7 +416,7 @@ func (s *Server) wifiNetworks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	routes := s.core.Store.Get().WiFiRoutes
+	routes := s.core.Store.View().WiFiRoutes
 	out := make([]netView, 0, len(nets))
 	for _, n := range nets {
 		route := "tunnel"

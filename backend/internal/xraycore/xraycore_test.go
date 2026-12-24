@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -25,6 +26,9 @@ func TestParseVersion(t *testing.T) {
 }
 
 func TestExtract(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("runs a shell script")
+	}
 	dir := t.TempDir()
 	zp := filepath.Join(dir, "x.zip")
 	f, _ := os.Create(zp)

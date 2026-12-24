@@ -1,0 +1,270 @@
+/* =====================================================================
+   2.8 responsive layer (last in the cascade): every screen from a 280 px
+   folded phone to a 4K TV, in either orientation, with touch, mouse or a
+   remote. Order: viewport units, touch, narrow phones, short screens,
+   large screens, old browsers.
+   ===================================================================== */
+
+/* ---- the real visible height ----
+   100vh on phones includes the strip behind the address bar, so the end of
+   the menu and the buttons of a dialog were hidden under it. */
+@supports (height: 100dvh) {
+  .app, .login-wrap { min-height: 100dvh; }
+  .sidebar { height: 100dvh; }
+  .modal { max-height: calc(100dvh - 32px); }
+}
+/* A page sliding in must not flash a sideways scroll bar on desktops. */
+html { overflow-x: hidden; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+
+/* The backdrop glow is its own fixed layer: background-attachment: fixed
+   repainted the whole screen on every scrolled frame (and iOS ignores it). */
+:root[data-theme] body { background: var(--bg); }
+:root[data-theme] body::before { content: ''; position: fixed; inset: 0; z-index: -1; pointer-events: none; }
+:root[data-theme='dawn'] body::before {
+  background:
+    radial-gradient(900px 500px at 0% -10%, rgba(91, 69, 224, 0.07), transparent 60%),
+    radial-gradient(700px 420px at 100% 0%, rgba(212, 118, 10, 0.07), transparent 60%);
+}
+:root[data-theme='hacker'] body::before { background: radial-gradient(1100px 600px at 50% -20%, rgba(57, 255, 122, 0.08), transparent 65%); }
+
+/* ---- content that must never push its box open ---- */
+.badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.badge > svg { flex-shrink: 0; }
+.truncate ~ .badge { flex-shrink: 0; }
+.fw-list { grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); }
+.provider-grid { grid-template-columns: repeat(auto-fill, minmax(min(170px, 100%), 1fr)); }
+.core-pick .select { min-width: min(220px, 100%); }
+.setting > .grow, .hero-main > .grow { min-width: min(200px, 100%); }
+.callout > div > b:not(:first-child), .callout > div > * b { display: inline; margin: 0; }
+.callout > div { min-width: 0; overflow-wrap: anywhere; }
+.page-title, .card-title, .card-sub, .setting-desc, .hero-title { overflow-wrap: break-word; }
+/* The fault text of a check is the useful part: it wraps, it isn't cut. */
+.step-detail { overflow-wrap: anywhere; line-height: 1.5; }
+[dir='rtl'] .step-detail { text-align: right !important; }
+
+/* Finding a device by name was only possible on a computer. */
+.dev-search { width: 220px; min-height: 40px; height: 40px; }
+@media (max-width: 520px) {
+  .card-head:has(> .dev-search) { flex-wrap: wrap; }
+  .dev-search { width: 100%; height: 44px; }
+}
+
+/* A Latin name in a Persian page is cut at its end, not its beginning
+   (the country is usually the first word), and still sits on the right. */
+[dir='rtl'] .truncate[dir='auto'] { text-align: right; }
+[dir='ltr'] .truncate[dir='auto'] { text-align: left; }
+
+/* The row of quick actions has seven: the last ones fill their row. */
+@media (min-width: 521px) and (max-width: 1280px) {
+  .quick-btn:last-child:nth-child(4n + 3) { grid-column: span 2; }
+}
+@media (min-width: 341px) and (max-width: 520px) {
+  .quick-btn:last-child:nth-child(3n + 1) { grid-column: 1 / -1; flex-direction: row; min-height: 62px; padding-block: 8px; }
+  .quick-btn:last-child:nth-child(3n + 1) .quick-icon { width: 38px; height: 38px; }
+}
+@media (max-width: 340px) {
+  .quick-btn:last-child:nth-child(2n + 1) { grid-column: 1 / -1; flex-direction: row; min-height: 62px; padding-block: 8px; }
+}
+
+/* ---- touch ---- */
+@media (pointer: coarse) {
+  /* iOS zooms the page into any field whose text is under 16 px, and never
+     zooms back out. */
+  .input, .select, .textarea, input, select, textarea { font-size: 16px; }
+  .seg button { min-height: 40px; padding-inline: 14px; }
+  .chip { height: 40px; }
+  .stat-action { min-height: 40px; }
+  .daypick button { height: 44px; }
+  .site-row { min-height: 48px; }
+  input[type='range'] { height: 36px; }
+  .link-inline { padding-block: 10px; margin-block: -10px; }
+}
+/* A tap leaves :hover stuck on the last thing touched. */
+@media (hover: none) {
+  .quick-btn:hover, .hop:hover, .theme-card:hover, .speed-go:hover, .nav-item:hover .nav-icon { transform: none; }
+  .quick-btn:hover, .quick-btn.danger:hover { border-color: var(--border); box-shadow: none; }
+  .quick-btn:hover .quick-icon, .quick-btn.danger:hover .quick-icon { background: color-mix(in srgb, var(--q) 13%, transparent); color: var(--q); transform: none; }
+  .quick-btn:hover::before { transform: scaleX(0); }
+  .quick-btn:active { transform: scale(0.97); }
+  .nav-item:not(.active):hover, .srv:not(.active):hover, .list-item.clickable:hover { background: transparent; }
+  .nav-item:not(.active):active, .srv:not(.active):active, .list-item.clickable:active { background: var(--bg-sunken); }
+}
+
+/* ---- phones and small tablets ---- */
+.link-inline, .kv a, a.ltr { display: inline-block; padding-block: 3px; }
+@media (max-width: 860px) {
+  .modal { max-height: 92vh; max-height: 92dvh; overscroll-behavior: contain; }
+  .overlay:not(.palette-wrap) .modal { width: min(100%, 680px); }
+  .nav, .modal, .site-list, .log { -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+  /* Rows of tabs that go on past the edge show a soft shade there. */
+  .tabs, .seg {
+    background:
+      linear-gradient(to right, var(--bg-sunken) 40%, transparent) left / 26px 100% no-repeat local,
+      linear-gradient(to left, var(--bg-sunken) 40%, transparent) right / 26px 100% no-repeat local,
+      linear-gradient(to right, var(--border-strong), transparent) left / 14px 100% no-repeat scroll,
+      linear-gradient(to left, var(--border-strong), transparent) right / 14px 100% no-repeat scroll,
+      var(--bg-sunken);
+    scroll-snap-type: x proximity; overscroll-behavior-x: contain;
+  }
+  .tab { scroll-snap-align: center; }
+  /* The logo's endless spin repaints an SVG 60 times a second; on a phone
+     that is battery for decoration. It still draws itself in. */
+  .topbar-logo .logo-arc, .sidebar .logo-arc, .topbar-logo .logo-core, .sidebar .logo-core { animation: none; }
+}
+@media (min-width: 521px) and (max-width: 860px) {
+  /* Large phones on their side, small tablets: two columns still fit. */
+  .grid.g2 > .field, .g2:has(> .field) { min-width: 0; }
+  .g2:has(> .field), .g3:has(> .field) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hero-live { grid-template-columns: auto minmax(0, 1fr); }
+  .rates { flex-direction: column; min-width: 150px; }
+  .mobile-bar { max-width: 560px; margin-inline: auto; }
+}
+
+@media (min-width: 680px) and (max-width: 860px) {
+  .chain { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
+@media (max-width: 520px) {
+  .topbar { gap: 2px; }
+  .topbar-title { font-size: 14.5px; margin-inline-start: 4px; }
+  .clock { margin-inline-end: 0; padding-inline: 4px; }
+  .clock-sec { display: none; }
+  .provider-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .provider { padding: 11px 8px; }
+  .provider-ips { font-size: 11px; }
+  .card-foot > .btn { flex: 1 1 auto; }
+  /* A long description isn't squeezed into a column beside its button. */
+  .card-head { flex-wrap: wrap; row-gap: 12px; }
+  .card-head > .grow { flex: 1 1 165px; }
+  .page-sub { font-size: 13.5px; }
+  .empty { padding: 24px 16px; }
+
+  /* A device: name and tags on top, its two speeds side by side below. */
+  .dev-row { flex-wrap: wrap; row-gap: 10px; }
+  .dev-row > .speeds { flex: 1 0 100%; flex-direction: row; gap: 8px; }
+  .dev-row > .speeds > * { flex: 1; min-width: 0; height: 28px; }
+
+  /* Rows whose figures or buttons need their own line. */
+  .row-split { flex-wrap: wrap; row-gap: 8px; }
+  .row-split > .grow { flex: 1 1 140px; }
+  .row-split > .row-end { flex: 1 1 100%; display: flex; justify-content: space-between; gap: 10px; text-align: start !important; }
+  /* A server: its name gets the line, delay and buttons go below. */
+  .srv-row { flex-wrap: wrap; row-gap: 6px; }
+  .srv-row > .grow { flex: 1 1 calc(100% - 40px); }
+  .srv-row > .srv-radio + .grow + * { margin-inline: 32px auto; }
+  .step-row { flex-wrap: wrap; row-gap: 8px; }
+  .step-row > .grow { flex: 1 1 130px; }
+  .port-row { flex-wrap: wrap; row-gap: 4px; }
+  .port-row > .grow { flex: 1 0 100%; text-align: start !important; }
+}
+@media (max-width: 400px) {
+  .content { padding-inline: 12px; }
+  .topbar-logo { display: none !important; }
+  .card-pad { padding: 16px; }
+  .list-item, .srv, .card-head, .card-body, .card-foot { padding-inline: 14px; }
+  .modal-body, .modal-head, .modal-foot { padding-inline: 16px; }
+  .hero-main { gap: 12px; }
+  .hero-main > .grow { flex: 1 1 130px; min-width: 0; }
+  .orb { width: 54px !important; height: 54px !important; }
+  .hero-title { font-size: 17.5px; }
+  .chain { padding-inline: 12px; }
+  .hop { padding: 8px; }
+  .rate { gap: 8px; }
+  .rate-val { font-size: 18px; }
+  .rate-icon { width: 32px; height: 32px; border-radius: 10px; }
+}
+@media (max-width: 340px) {
+  .chain, .provider-grid, .theme-grid, .live-grid { grid-template-columns: minmax(0, 1fr); }
+  .stat-mini { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  .rates { flex-direction: column; gap: 10px; }
+  .card-head .head-icon { display: none; }
+  .mb-label { font-size: 10px; }
+  .btn { white-space: normal; line-height: 1.35; padding-block: 6px; }
+  .btn.icon { padding: 0; }
+  .login { padding: 22px 18px 24px; }
+}
+
+@media (max-width: 300px) { .clock { display: none; } }
+
+/* ---- short screens: a phone on its side, a small laptop ---- */
+@media (max-width: 860px) and (max-height: 480px) {
+  .topbar { min-height: 48px; }
+  .topbar .btn.icon, .topbar .search-btn { height: 40px; min-height: 40px; }
+  .mobile-bar { padding: 4px; border-radius: 18px; bottom: calc(6px + env(safe-area-inset-bottom, 0px)); }
+  .mobile-bar button { min-height: 40px; padding: 2px 0; flex-direction: row; justify-content: center; gap: 6px; }
+  .mb-ink { top: 4px; bottom: 4px; inset-inline-start: 4px; width: calc((100% - 8px) / 5); border-radius: 14px; }
+  .content { padding-bottom: calc(76px + env(safe-area-inset-bottom, 0px)); }
+  .toasts { bottom: calc(64px + env(safe-area-inset-bottom, 0px)); }
+  .modal { max-height: calc(100dvh - 8px); }
+  .modal-head { padding-block: 8px; min-height: 0; }
+  .modal-body { padding-block: 12px; }
+  .modal-foot { padding-block: 8px; }
+}
+@media (max-height: 620px) {
+  /* The whole menu scrolls, not a sliver of it between head and foot. */
+  .sidebar { overflow-y: auto; scrollbar-width: none; }
+  .sidebar::-webkit-scrollbar { display: none; }
+  .nav { flex: 1 0 auto; overflow: visible; }
+  .rail-toggle { inset-inline-end: 4px; }
+  .palette-wrap { padding-top: 12px; }
+  .login-wrap { place-items: start center; overflow-y: auto; }
+}
+
+/* ---- large screens: use the room, keep lines readable ---- */
+@media (min-width: 1600px) {
+  :root { --fs-xs: 12.5px; --fs-sm: 13.5px; --fs-md: 15px; --sidebar-w: 288px; }
+  .content { max-width: 1480px; padding-inline: 36px; }
+  .grid { gap: 20px; }
+  .page .stack { gap: 20px; }
+}
+@media (min-width: 2200px) {
+  :root { --fs-xs: 14px; --fs-sm: 15px; --fs-md: 17px; --fs-lg: 20px; --fs-xl: 26px; --fs-2xl: 34px; --sidebar-w: 330px; }
+  .content { max-width: 1860px; padding-inline: 48px; }
+  .topbar { min-height: 70px; }
+  .btn { font-size: 16px; min-height: 46px; }
+  .btn.sm { font-size: 15px; min-height: 40px; }
+  .btn.icon { width: 46px; }
+  .btn.sm.icon { width: 40px; }
+  .card-title { font-size: 19px; }
+  .nav-label, .dev-name, .topbar-title { font-size: 17px; }
+  .badge, .ss-v { font-size: 14px; }
+  .badge { min-height: 28px; }
+  .ss-k, .nav-group-title, .rate-unit, .chart-axis, .hero-chart-axis, .clock-meta { font-size: 13px; }
+   .quick-btn, .seg button, .tab, .field label, .health { font-size: 16px; }
+  .stat-value { font-size: 32px; }
+  .stat-value-sm, .stat-state { font-size: 25px; }
+  .rate-val, .hero-title { font-size: 30px; }
+  .stat-sub, .stat-label, .callout, .lat, .speed-chip { font-size: 15px; }
+  .speed-chip { height: 30px; min-width: 130px; }
+  .input, .select, .textarea { min-height: 50px; }
+  .modal { max-width: 680px; }
+}
+
+/* A 4K screen without system scaling: everything half as big again.
+   (vh isn't zoomed, so full heights are divided back.) */
+@media (min-width: 3000px) {
+  .app, .overlay, .toasts, .login-wrap { zoom: 1.4; }
+  .app, .login-wrap { min-height: calc(100vh / 1.4); }
+  .sidebar { height: calc(100vh / 1.4); }
+  .modal { max-height: calc(100vh / 1.4 - 40px); }
+}
+
+/* ---- older browsers (no color-mix): solid surfaces instead of clear ones ---- */
+@supports not (color: color-mix(in srgb, red, blue)) {
+  .sidebar { background: var(--sidebar); }
+  .topbar { background: var(--bg); }
+  .mobile-bar, .login { background: var(--bg-elev); }
+  .stat .stat-icon, .quick-icon, .quick-btn.on .quick-icon, .health-ic, .ss-ic, .rate.down .rate-icon, .rate.up .rate-icon { background: var(--primary-soft); }
+  .orb-disc { fill: var(--primary-soft); }
+  .callout { border-color: var(--border); }
+  .hop.bad, .stat.bad { border-color: var(--danger-strong); }
+}
+@media (max-width: 860px) {
+  /* Exit address and delay both matter: two short lines, not "185.2…". */
+  .mb-label { white-space: nowrap; }
+  :root[data-theme='hacker'] .mb-label { font-size: 9.5px; letter-spacing: -0.03em; }
+}
+
+/* The turning rings run on the graphics chip, not on the page. */
+.orb-orbit, .orb-sweep, .orb-sat, .logo-arc, .dir.live { will-change: transform; }
+/* On a narrow computer window too, the exit address and delay both show. */

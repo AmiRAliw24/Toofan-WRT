@@ -95,7 +95,7 @@ export function ago(unix: number): string {
 }
 
 export function clock(unix: number): string {
-  return new Date(unix * 1000).toLocaleTimeString(lang.value === 'fa' ? 'fa-IR' : 'en-GB', {
+  return new Date(unix * 1000).toLocaleTimeString(dateLocale(), {
     hour: '2-digit',
     minute: '2-digit',
   });

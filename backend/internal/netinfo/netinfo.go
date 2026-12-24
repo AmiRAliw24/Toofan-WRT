@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"toofanwrt/internal/env"
 )
@@ -27,7 +28,7 @@ type Info struct {
 }
 
 func client(socksPort int) *http.Client {
-	tr := &http.Transport{}
+	tr := &http.Transport{DisableKeepAlives: true} // one-off client: no idle connections left behind
 	if socksPort > 0 {
 		pu, _ := url.Parse(fmt.Sprintf("socks5h://127.0.0.1:%d", socksPort))
 		tr.Proxy = http.ProxyURL(pu)
@@ -146,8 +147,14 @@ var faNames = []struct{ key, fa string }{
 
 func withFa(i Info) Info {
 	l := strings.ToLower(i.ISP)
+	words := " " + strings.Join(strings.FieldsFunc(l, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}), " ") + " "
 	for _, n := range faNames {
-		if strings.Contains(l, n.key) {
+		// Short keys (mtn, mci, tci, tic) must be whole words: "tic" is
+		// inside "Atlantic", "mtn" inside other names.
+		if len(n.key) <= 4 && strings.Contains(words, " "+n.key+" ") ||
+			len(n.key) > 4 && strings.Contains(l, n.key) {
 			i.ISPFa = n.fa
 			break
 		}

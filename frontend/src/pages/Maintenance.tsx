@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'preact/hooks';
 import { ArchiveRestore, CheckCircle2, CloudDownload, Download, ExternalLink, FileJson, PackageOpen, RefreshCw, Trash2, Upload, Wrench, XCircle } from 'lucide-preact';
-import { get, post } from '../api';
+import { authed, get, post } from '../api';
 import { L, ago } from '../i18n';
+import { errText } from '../errors';
 import { Btn, Card, CardHead, Field, confirmDialog, run, toast } from '../ui';
+import { Flow } from '../icons';
 
 interface UpdResult { ok: boolean; from: string; to: string; error?: string; at: number }
 interface UpdStatus { state: string; error?: string; target?: string; current: string; last?: UpdResult }
@@ -29,6 +31,7 @@ function upload(path: string, file: File, onProgress: (p: number) => void): Prom
     x.onload = () => {
       let d: any = {};
       try { d = JSON.parse(x.responseText); } catch {}
+      if (x.status === 401) authed.value = false;
       x.status >= 200 && x.status < 300 ? resolve(d) : reject(new Error(d.error || x.statusText));
     };
     x.onerror = () => reject(new Error(L('ارسال فایل ناموفق بود', 'Upload failed')));
@@ -69,6 +72,26 @@ export function UpdateCard() {
 
   const finish = async (old: string) => {
     setPhase('install');
+    // An online update downloads first, which can take minutes on a slow
+    // line; only then does the panel go away. Waiting for the new version
+    // from the start reported a slow download as a failed start.
+    for (let miss = 0; miss < 3; ) {
+      try {
+        const { status } = await get<{ status: UpdStatus }>('/update');
+        miss = 0;
+        if (status.state === 'failed') {
+          setPhase('');
+          setSt(status);
+          toast(L('به‌روزرسانی انجام نشد: ', 'The update failed: ') + (status.error || ''), true);
+          return;
+        }
+        if (status.current !== old || (status.state !== 'downloading' && status.state !== 'verifying')) break;
+      } catch (e: any) {
+        if (e?.status === 401) return;
+        miss++;
+      }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
     const v = await waitForVersion(old);
     if (v) {
       toast(L(`به‌روزرسانی انجام شد: ${v}`, `Updated to ${v}`));
@@ -93,7 +116,7 @@ export function UpdateCard() {
     } catch (e: any) {
       setProgress(null);
       setPhase('');
-      toast(e.message, true);
+      toast(errText(e.message), true);
     }
   };
 
@@ -118,7 +141,7 @@ export function UpdateCard() {
             {st.last.ok ? <CheckCircle2 size={18} /> : <XCircle size={18} />}
             <div>
               <b>{st.last.ok ? L('آخرین به‌روزرسانی موفق بود', 'Last update succeeded') : L('آخرین به‌روزرسانی برگردانده شد', 'Last update was rolled back')}</b>
-              <span class="mono">{st.last.from} → {st.last.to}</span> · {ago(st.last.at)}
+              <span class="mono flow-line">{st.last.from} <Flow size={12} /> {st.last.to}</span> · {ago(st.last.at)}
             </div>
           </div>
         )}
@@ -186,7 +209,7 @@ export function BackupCard() {
                 await upload('/system/restore', f, setProgress);
                 toast(L('بازگردانی شد؛ روتر در حال راه‌اندازی مجدد است', 'Restored; the router is rebooting'));
               } catch (e: any) {
-                toast(e.message, true);
+                toast(errText(e.message), true);
               }
               setBusy('');
             }}><ArchiveRestore size={17} />{busy === 'restore' ? `${Math.round(progress * 100)}%` : L('بازگردانی از فایل', 'Restore from file')}</Btn>

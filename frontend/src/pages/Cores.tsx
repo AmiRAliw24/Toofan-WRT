@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'preact/hooks';
 import { Cpu, Database, Download, ExternalLink, RotateCcw, ShieldCheck } from 'lucide-preact';
 import { get, post, usePoll } from '../api';
-import { L, ago, bytes, num } from '../i18n';
+import { L, ago, bytes } from '../i18n';
+import { errText } from '../errors';
 import { Badge, Btn, Card, CardHead, Meter, Setting, Skeleton, Toggle, confirmDialog, run } from '../ui';
 
 interface Engine { path: string; version: string }
@@ -24,14 +25,24 @@ function stageText(j: CoreJob) {
   }
 }
 
+/** cmpVersion compares dotted versions number by number. */
+function cmpVersion(a: string, b: string): number {
+  const x = a.split(/[.-]/).map(Number), y = b.split(/[.-]/).map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] || 0) - (y[i] || 0);
+    if (d) return d;
+  }
+  return 0;
+}
+
 /** XrayCoreCard: pick, update or roll back the Xray version (like 3x-ui). */
 export function XrayCoreCard() {
-  const { data, reload } = usePoll<CoresResp>('/xray', 0);
+  const { data, error, reload } = usePoll<CoresResp>('/xray', 0);
   const [rels, setRels] = useState<Release[] | null>(null);
   const [relErr, setRelErr] = useState('');
   const [pick, setPick] = useState('');
   useEffect(() => {
-    get<Release[]>('/xray/releases').then((r) => { setRels(r); }).catch((e) => setRelErr(e.message));
+    get<Release[]>('/xray/releases').then((r) => { setRels(r); }).catch((e) => setRelErr(errText(e.message)));
   }, []);
   // Poll quickly while an install runs.
   useEffect(() => {
@@ -39,9 +50,12 @@ export function XrayCoreCard() {
     const t = setInterval(reload, 1000);
     return () => clearInterval(t);
   }, [data?.job.running]);
-  if (!data) return <Skeleton h={220} />;
+  if (!data) return <Card><Skeleton h={220} error={error} retry={reload} /></Card>;
   const latest = rels?.find((r) => !r.prerelease);
   const current = data.main.version;
+  // Only a higher version is an update: a hand-picked newer one was offered
+  // a downgrade as "update".
+  const newer = !!latest && !!current && cmpVersion(latest.version, current) > 0;
   const sel = pick || latest?.tag || '';
   const selVer = sel.replace(/^v/, '');
   const job = data.job;
@@ -58,7 +72,7 @@ export function XrayCoreCard() {
     <Card>
       <CardHead icon={<Cpu size={20} />} tone="info" title={L('هستهٔ Xray', 'Xray core')}
         sub={L('نسخهٔ موتور اینترنت آزاد را انتخاب یا به‌روز کنید؛ مستقیم از GitHub رسمی XTLS', 'Pick or update the free-internet engine; straight from the official XTLS GitHub')}
-        action={latest && current && latest.version !== current && !job.running
+        action={latest && newer && !job.running
           ? <Btn sm kind="primary" onClick={() => install(latest.tag)}><Download size={15} />{L(`به‌روزرسانی به ${latest.version}`, `Update to ${latest.version}`)}</Btn>
           : undefined} />
       <div class="card-body stack">
@@ -69,7 +83,7 @@ export function XrayCoreCard() {
           </div>
           <div class="row wrap" style="gap:6px">
             {latest && current === latest.version && <Badge tone="ok">{L('آخرین نسخه', 'Latest')}</Badge>}
-            {latest && current && current !== latest.version && <Badge tone="warn">{L(`نسخهٔ جدید: ${latest.version}`, `New: ${latest.version}`)}</Badge>}
+            {latest && newer && <Badge tone="warn">{L(`نسخهٔ جدید: ${latest.version}`, `New: ${latest.version}`)}</Badge>}
             {data.pinned && <Badge>{L('انتخاب دستی', 'Chosen manually')}</Badge>}
           </div>
         </div>
@@ -99,7 +113,7 @@ export function XrayCoreCard() {
             {!rels && <option>{relErr ? L('فهرست نسخه‌ها دریافت نشد', 'Could not load versions') : L('در حال دریافت فهرست…', 'Loading versions…')}</option>}
             {rels?.map((r) => (
               <option value={r.tag}>
-                {r.version}{r.prerelease ? ' (pre-release)' : ''}{r.version === current ? ' ✓' : ''} — {new Date(r.published * 1000).toISOString().slice(0, 10)}
+                {r.version}{r.prerelease ? ' (pre-release)' : ''}{r.version === current ? L(' (نصب‌شده)', ' (installed)') : ''} — {new Date(r.published * 1000).toISOString().slice(0, 10)}
               </option>
             ))}
           </select>
@@ -136,13 +150,13 @@ const tagDate = (t: string) => (/^\d{12}$/.test(t) ? `${t.slice(0, 4)}-${t.slice
 
 /** GeoCard: geosite/geoip from chocolate4u/Iran-v2ray-rules, updatable. */
 export function GeoCard() {
-  const { data, reload } = usePoll<GeoResp>('/geo', 0);
+  const { data, error, reload } = usePoll<GeoResp>('/geo', 0);
   useEffect(() => {
     if (!data?.job.running) return;
     const t = setInterval(reload, 1000);
     return () => clearInterval(t);
   }, [data?.job.running]);
-  if (!data) return <Skeleton h={220} />;
+  if (!data) return <Card><Skeleton h={220} error={error} retry={reload} /></Card>;
   const job = data.job;
   const m = data.meta;
   const size = (f: string) => m.files?.[f]?.size || 0;

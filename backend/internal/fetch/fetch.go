@@ -22,7 +22,7 @@ import (
 var SocksPort int
 
 func client(viaTunnel bool, timeout time.Duration) *http.Client {
-	tr := &http.Transport{ResponseHeaderTimeout: 30 * time.Second}
+	tr := &http.Transport{ResponseHeaderTimeout: 30 * time.Second, DisableKeepAlives: true}
 	if viaTunnel {
 		pu, _ := url.Parse(fmt.Sprintf("socks5h://127.0.0.1:%d", SocksPort))
 		tr.Proxy = http.ProxyURL(pu)
@@ -170,6 +170,10 @@ func SHA256Line(dgst string) string {
 // answer into out, direct first and then via the tunnel. Unlike Get it
 // returns any HTTP status with the body decoded, because APIs (OpenWrt's
 // image builder) put the reason for a refusal in it.
+// directJSONTimeout caps the direct attempt of JSON when a tunnel is
+// there to fall back on.
+const directJSONTimeout = 10 * time.Second
+
 func JSON(method, rawURL string, body, out any, timeout time.Duration) (int, error) {
 	var payload []byte
 	if body != nil {
@@ -189,7 +193,14 @@ func JSON(method, rawURL string, body, out any, timeout time.Duration) (int, err
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		resp, err := client(tunnel, timeout).Do(req)
+		t := timeout
+		if !tunnel && SocksPort != 0 {
+			// The direct try comes first and is often filtered: it must not
+			// keep the page waiting a minute before the tunnel is tried (the
+			// firmware page hung for over 40 s).
+			t = min(timeout, directJSONTimeout)
+		}
+		resp, err := client(tunnel, t).Do(req)
 		if err != nil {
 			lastErr = err
 			continue

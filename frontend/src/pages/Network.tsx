@@ -2,7 +2,8 @@ import { useEffect, useState } from 'preact/hooks';
 import { Clock, Lock, Network as NetIcon, Radar, Router, Save, Wifi } from 'lucide-preact';
 import { get, post } from '../api';
 import { L } from '../i18n';
-import { Btn, Card, CardHead, Field, Modal, Password, Seg, Skeleton, confirmDialog, run, toast } from '../ui';
+import { errText } from '../errors';
+import { Btn, Card, CardHead, Field, Modal, Password, Seg, Skeleton, confirmDialog, run, toast, press } from '../ui';
 
 interface WAN { proto: string; username?: string; password?: string; ipaddr?: string; netmask?: string; gateway?: string; dns?: string[] | null }
 interface LAN { ipaddr: string; netmask: string; dhcpStart: number; dhcpLimit: number; leaseTime: string }
@@ -11,18 +12,20 @@ interface Net { wan: WAN; lan: LAN; system: Sys; zones: string[] }
 
 function useNet() {
   const [d, setD] = useState<Net | null>(null);
-  useEffect(() => { get<Net>('/network').then(setD).catch(() => {}); }, []);
-  return d;
+  const [err, setErr] = useState('');
+  const load = () => get<Net>('/network').then((r) => { setD(r); setErr(''); }).catch((e) => setErr(errText(e.message)));
+  useEffect(() => { load(); }, []);
+  return { d, err, load };
 }
 
 const inp = (set: (v: string) => void) => (e: Event) => set((e.target as HTMLInputElement).value);
 
 export function WanCard() {
-  const d = useNet();
+  const { d, err, load } = useNet();
   const [f, setF] = useState<WAN | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => { if (d) setF({ ...d.wan, password: '' }); }, [d]);
-  if (!f) return <Skeleton h={260} />;
+  if (!f) return <Card><Skeleton h={260} error={err} retry={load} /></Card>;
   const up = (p: Partial<WAN>) => setF({ ...f, ...p });
   return (
     <Card>
@@ -65,7 +68,7 @@ export function WanCard() {
 }
 
 export function LanCard() {
-  const d = useNet();
+  const { d } = useNet();
   const [f, setF] = useState<LAN | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => { if (d) setF(d.lan); }, [d]);
@@ -106,7 +109,7 @@ export function LanCard() {
 }
 
 export function SystemSettingsCard() {
-  const d = useNet();
+  const { d } = useNet();
   const [f, setF] = useState<Sys | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => { if (d) setF(d.system); }, [d]);
@@ -159,7 +162,7 @@ export function UplinkCard({ slot = 1, otherBand = '', onChange }: { slot?: 1 | 
   const load = () => get<Uplink>(`/network/uplink?slot=${slot}`).then((u) => { setSt(u); }).catch(() => {});
   useEffect(() => {
     load();
-    const t = setInterval(load, 5000);
+    const t = setInterval(() => { if (!document.hidden) load(); }, 5000);
     return () => clearInterval(t);
   }, []);
   const scan = async () => {
@@ -216,10 +219,10 @@ export function UplinkCard({ slot = 1, otherBand = '', onChange }: { slot?: 1 | 
         {nets && nets.length > 0 && (
           <div class="card" style="box-shadow:none">
             {nets.map((n) => (
-              <div class="list-item clickable" onClick={() => { setPick(n); setKey(''); }}>
+              <div class="list-item clickable" {...press(() => { setPick(n); setKey(''); })}>
                 <Bars dbm={n.signal} />
                 <div class="grow" style="min-width:0">
-                  <div class="truncate" style="font-weight:700"><bdi>{n.ssid}</bdi></div>
+                  <div class="truncate" dir="auto" style="font-weight:700">{n.ssid}</div>
                   <div class="tiny faint">{bandLabel(n.band)} · {L('کانال', 'ch')} {n.channel}</div>
                 </div>
                 {n.encryption === 'none' ? <span class="badge warn">{L('بی‌رمز', 'Open')}</span>

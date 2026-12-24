@@ -4,6 +4,7 @@ import { get, post, usePoll } from '../api';
 import { go, onRefresh } from '../app';
 import { L, ago, lang, num } from '../i18n';
 import { Badge, Btn, Card, CardHead, Empty, Field, PageHead, Setting, Skeleton, Toggle, run } from '../ui';
+import { Flow } from '../icons';
 
 interface NAT { type: string; publicIp: string; wanIp: string; doubleNat: boolean; mapping: string; servers: number; testedAt: number; error?: string }
 interface Mapping { proto: string; extPort: number; intAddr: string; intPort: number; desc: string }
@@ -95,12 +96,12 @@ function UPnPCard({ u, reload }: { u: GamingResp['upnp']; reload: () => void }) 
       {u.enabled && (u.mappings || []).length > 0 && (
         <div>
           {(u.mappings || []).map((m) => (
-            <div class="list-item">
+            <div class="list-item port-row" key={m.proto + m.extPort}>
               <Badge>{m.proto}</Badge>
               <span class="mono">{m.extPort}</span>
-              <span class="faint">→</span>
+              <span class="faint"><Flow size={13} /></span>
               <span class="mono">{m.intAddr}:{m.intPort}</span>
-              <span class="grow small muted truncate ltr" style="text-align:end">{m.desc}</span>
+              <span class="grow small muted truncate ltr" style="text-align:end" title={m.desc}>{m.desc}</span>
             </div>
           ))}
         </div>
@@ -189,15 +190,15 @@ function SQMCard({ d, reload, lastDown }: { d: GamingResp; reload: () => void; l
 }
 
 export function Gaming() {
-  const { data, reload } = usePoll<GamingResp>('/gaming', 10000);
+  const { data, error, reload } = usePoll<GamingResp>('/gaming', 10000);
   const speed = usePoll<{ downMbps: number }>('/speedtest', 0);
   lang.value;
   useEffect(() => onRefresh(reload), [reload]);
-  if (!data) return <Skeleton h={500} />;
+  if (!data) return <Card><Skeleton h={500} error={error} retry={reload} /></Card>;
   const prio = data.priority || [];
   return (
     <div class="stack">
-      <PageHead title={L('بازی و کیفیت اتصال', 'Gaming & connection quality')} sub={L('نوع NAT، باز کردن پورت، تأخیر زیر بار و اولویت دستگاه‌های بازی', 'NAT type, port opening, latency under load and gaming device priority')} />
+      <PageHead art="gaming" title={L('بازی و کیفیت اتصال', 'Gaming & connection quality')} sub={L('نوع NAT، باز کردن پورت، تأخیر زیر بار و اولویت دستگاه‌های بازی', 'NAT type, port opening, latency under load and gaming device priority')} />
       <div class="grid g3">
         <Card class="stat">
           <div class="stat-label"><Zap size={16} />{L('پینگ داخلی', 'Domestic ping')}</div>
@@ -210,7 +211,7 @@ export function Gaming() {
         <Card class="stat">
           <div class="stat-label"><Gamepad2 size={16} />{L('دستگاه‌های اولویت‌دار', 'Priority devices')}</div>
           <div class="stat-value">{num(prio.length)}</div>
-          <div class="stat-sub"><a href="#/devices" onClick={(e) => { e.preventDefault(); go('devices'); }}>{L('تنظیم از صفحهٔ دستگاه‌ها', 'Set on the Devices page')}</a></div>
+          <div class="stat-sub"><a class="link-inline" href="#/devices" onClick={(e) => { e.preventDefault(); go('devices'); }}>{L('تنظیم از صفحهٔ دستگاه‌ها', 'Set on the Devices page')}</a></div>
         </Card>
       </div>
       <div class="grid g2">

@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
-import { Languages, Tornado } from 'lucide-preact';
+import { Languages, LogIn } from 'lucide-preact';
+import { Logo } from '../icons';
+import { NetField } from '../netmap';
 import { authed, get, post } from '../api';
 import { L, lang, setLang } from '../i18n';
 import { Btn, Card, Field, Password, toast } from '../ui';
@@ -24,17 +26,19 @@ export function Login() {
   };
   return (
     <div class="login-wrap">
+      <div class="login-aurora" aria-hidden="true"><i /><i /></div>
+      <NetField />
       <Card class="login">
         <form onSubmit={submit} class="stack">
-          <div class="row" style="gap:14px">
-            <div class="brand-logo"><Tornado size={22} /></div>
-            <div class="grow">
-              <div class="brand-name">ToofanWrt</div>
-              <div class="brand-sub">{L('پنل مدیریت روتر', 'Router panel')}</div>
-            </div>
+          <div class="login-top">
             <Btn sm kind="ghost" onClick={() => setLang(lang.value === 'fa' ? 'en' : 'fa')}>
               <Languages size={16} />{lang.value === 'fa' ? 'English' : 'فارسی'}
             </Btn>
+          </div>
+          <div class="login-brand">
+            <Logo size={76} />
+            <div class="brand-name">Toofan<b>Wrt</b></div>
+            <div class="brand-sub">{L('پنل مدیریت روتر', 'Router panel')}</div>
           </div>
           <Field label={L('رمز روتر', 'Router password')} hint={L('همان رمز root روتر (SSH)', 'Same as the router root (SSH) password')}>
             <Password value={pw} onInput={setPw} autocomplete="current-password" />
@@ -49,7 +53,7 @@ export function Login() {
             <div class="tiny faint">{L('رمز را نمی‌دانید؟ با SSH وارد روتر شوید و دستور passwd را بزنید تا رمز تازه بگذارید.', 'Forgot it? SSH into the router and run passwd to set a new one.')}</div>
           )}
           <button type="submit" class="btn primary" disabled={busy || (!pw && !noPw)}>
-            {busy ? <span class="spinner" /> : L('ورود', 'Log in')}
+            {busy ? <span class="spinner" /> : <><LogIn size={18} />{L('ورود', 'Log in')}</>}
           </button>
         </form>
       </Card>

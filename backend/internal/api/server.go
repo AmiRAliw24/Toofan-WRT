@@ -2,17 +2,22 @@
 package api
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -38,12 +43,13 @@ type Server struct {
 }
 
 func New(c *core.Core, web fs.FS, version string) *Server {
-	return &Server{core: c, sess: newSessions(), web: web, Version: version}
+	return &Server{core: c, sess: openSessions(filepath.Join(env.DataDir, "sessions.json")), web: web, Version: version}
 }
 
 func (s *Server) Handler() http.Handler {
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/overview", s.overview)
+	api.HandleFunc("GET /api/stream", s.stream)
 	api.HandleFunc("GET /api/system", s.system)
 	api.HandleFunc("POST /api/system/reboot", s.reboot)
 	api.HandleFunc("POST /api/system/password", s.setPassword)
@@ -100,7 +106,7 @@ func (s *Server) Handler() http.Handler {
 	root.HandleFunc("POST /api/login", s.handleLogin)
 	root.HandleFunc("POST /api/logout", s.handleLogout)
 	root.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, map[string]any{"ok": true, "version": s.Version, "lang": s.core.Store.Get().Lang, "noPassword": rootHasNoPassword()})
+		writeJSON(w, map[string]any{"ok": true, "version": s.Version, "lang": s.core.Store.View().Lang, "noPassword": rootHasNoPassword()})
 	})
 	root.Handle("/api/", s.requireAuth(api))
 	root.Handle("/", s.static())
@@ -124,7 +130,8 @@ func (s *Server) static() http.Handler {
 		if p == "" {
 			p = "index.html"
 		}
-		if _, err := fs.Stat(s.web, p); err != nil {
+		// Directories too: the file server would list what is in them.
+		if st, err := fs.Stat(s.web, p); err != nil || st.IsDir() {
 			r.URL.Path = "/"
 			p = "index.html"
 		}
@@ -133,8 +140,55 @@ func (s *Server) static() http.Handler {
 		} else {
 			w.Header().Set("Cache-Control", "no-cache")
 		}
+		if s.serveGzip(w, r, p) {
+			return
+		}
 		fileServer.ServeHTTP(w, r)
 	})
+}
+
+// gzipped holds compressed copies of the panel's text files, made once on
+// first request: the JS and CSS shrink to about a third, which matters on a
+// phone over weak Wi-Fi, and the router compresses each file only once.
+var gzipped sync.Map // path -> []byte (nil: not worth compressing)
+
+func (s *Server) serveGzip(w http.ResponseWriter, r *http.Request, p string) bool {
+	ext := path.Ext(p)
+	switch ext {
+	case ".js", ".css", ".html", ".svg", ".json", ".txt":
+	default:
+		return false
+	}
+	if r.Method != http.MethodGet || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		return false
+	}
+	v, ok := gzipped.Load(p)
+	if !ok {
+		raw, err := fs.ReadFile(s.web, p)
+		if err != nil {
+			return false
+		}
+		var buf bytes.Buffer
+		zw, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+		zw.Write(raw)
+		zw.Close()
+		var b []byte
+		if buf.Len() < len(raw)*9/10 {
+			b = buf.Bytes()
+		}
+		v, _ = gzipped.LoadOrStore(p, b)
+	}
+	b, _ := v.([]byte)
+	if b == nil {
+		return false
+	}
+	h := w.Header()
+	h.Set("Content-Type", mime.TypeByExtension(ext))
+	h.Set("Content-Encoding", "gzip")
+	h.Set("Content-Length", strconv.Itoa(len(b)))
+	h.Add("Vary", "Accept-Encoding")
+	w.Write(b)
+	return true
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -179,7 +233,7 @@ type deviceView struct {
 }
 
 func (s *Server) deviceViews() []deviceView {
-	cfg := s.core.Store.Get()
+	cfg := s.core.Store.View()
 	list := s.core.Devices.List()
 	out := make([]deviceView, 0, len(list))
 	for _, d := range list {
@@ -198,6 +252,12 @@ func (s *Server) deviceViews() []deviceView {
 }
 
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, s.overviewData())
+}
+
+// overviewData is the home-page snapshot, shared by /api/overview and the
+// live stream.
+func (s *Server) overviewData() map[string]any {
 	devs := s.deviceViews()
 	online := 0
 	for _, d := range devs {
@@ -210,10 +270,10 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	if len(top) > 4 {
 		top = top[:4]
 	}
-	q := s.core.Quality.Report(10 * time.Minute)
-	cfg := s.core.Store.Get()
+	last := s.core.Quality.Last()
+	cfg := s.core.Store.View()
 	line, exit := s.core.PublicInfo()
-	writeJSON(w, map[string]any{
+	return map[string]any{
 		"system":   s.core.Sampler.Stats(),
 		"wan":      s.core.Sampler.WAN(),
 		"proxy":    s.core.Proxy.Status(),
@@ -221,12 +281,12 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		"iranMode": cfg.Proxy.IranMode,
 		"devices":  map[string]int{"total": len(devs), "online": online},
 		"top":      top,
-		"quality":  map[string]any{"ext": q.LastExt, "dom": q.LastDom},
+		"quality":  map[string]any{"ext": last.Ext, "dom": last.Dom},
 		"operator": line,
 		"exit":     exit,
 		"fwError":  s.core.LastError(),
 		"clock":    map[string]int64{"unixMs": time.Now().UnixMilli(), "offsetMin": int64(system.TZOffsetMinutes())},
-	})
+	}
 }
 
 func (s *Server) system(w http.ResponseWriter, r *http.Request) {
@@ -254,7 +314,13 @@ func (s *Server) setPassword(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
+	ip := clientIP(r)
+	if s.sess.throttled(ip) {
+		writeErr(w, http.StatusTooManyRequests, "too many attempts, try again in 5 minutes")
+		return
+	}
 	if !checkPassword(in.Current) {
+		s.sess.fail(ip)
 		writeErr(w, http.StatusForbidden, "current password is wrong")
 		return
 	}
@@ -262,11 +328,22 @@ func (s *Server) setPassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "password must be at least 8 characters")
 		return
 	}
+	if strings.ContainsAny(in.Password, "\r\n\x00") {
+		// passwd reads one line: the rest would silently become a different password.
+		writeErr(w, http.StatusBadRequest, "the password can't contain line breaks")
+		return
+	}
 	if env.Mock {
 		respond(w, nil)
 		return
 	}
 	_, err := env.RunInput(10*time.Second, in.Password+"\n"+in.Password+"\n", "passwd", "root")
+	if err == nil {
+		// Whoever was signed in with the old password is out; this one stays.
+		if c, e := r.Cookie(cookieName); e == nil {
+			s.sess.revokeOthers(c.Value)
+		}
+	}
 	respond(w, err)
 }
 
@@ -282,7 +359,7 @@ func (s *Server) backup(w http.ResponseWriter, r *http.Request) {
 	}
 	defer os.Remove(tmp)
 	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", "attachment; filename=\"backup-"+time.Now().Format("2006-01-02")+".tar.gz\"")
+	w.Header().Set("Content-Disposition", "attachment; filename=\"backup-"+env.Now().Format("2006-01-02")+".tar.gz\"")
 	http.ServeFile(w, r, tmp)
 }
 
@@ -308,7 +385,7 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 // ---- proxy ----
 
 func (s *Server) proxyGet(w http.ResponseWriter, r *http.Request) {
-	cfg := s.core.Store.Get().Proxy
+	cfg := s.core.Store.Get().Proxy // a copy: the links are blanked below
 	// Links contain credentials; the UI only needs the summary.
 	for i := range cfg.Servers {
 		cfg.Servers[i].Link = ""
@@ -353,6 +430,7 @@ func (s *Server) proxySettings(w http.ResponseWriter, r *http.Request) {
 		boolField("killSwitch", &p.KillSwitch)
 		boolField("blockIPv6", &p.BlockIPv6)
 		boolField("guestProxy", &p.GuestProxy)
+		boolField("allowQUIC", &p.AllowQUIC)
 		boolField("autoBest", &p.AutoBest)
 		boolField("subAutoUpdate", &p.SubAutoUpdate)
 		if v, ok := in["healthCheck"]; ok {
@@ -451,6 +529,15 @@ func (s *Server) proxyAddOpenVPN(w http.ResponseWriter, r *http.Request) {
 		for i, p := range c.Proxy.OpenVPN {
 			if p.ID == prof.ID {
 				c.Proxy.OpenVPN[i] = prof
+				// Same file again: refresh its server entry too (a new name).
+				for j := range c.Proxy.Servers {
+					if c.Proxy.Servers[j].ID == srv.ID {
+						srv.LatencyMs, srv.TestedAt, srv.TestError = c.Proxy.Servers[j].LatencyMs, c.Proxy.Servers[j].TestedAt, c.Proxy.Servers[j].TestError
+						c.Proxy.Servers[j] = srv
+						return nil
+					}
+				}
+				c.Proxy.Servers = append(c.Proxy.Servers, srv)
 				return nil
 			}
 		}
@@ -476,7 +563,7 @@ func (s *Server) proxyDeleteServers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.Failed {
-		for _, sv := range s.core.Store.Get().Proxy.Servers {
+		for _, sv := range s.core.Store.View().Proxy.Servers {
 			if sv.LatencyMs < 0 && sv.SubID == "" {
 				in.IDs = append(in.IDs, sv.ID)
 			}
@@ -538,7 +625,7 @@ func (s *Server) proxyTest(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		IDs []string `json:"ids"`
 	}
-	decode(w, r, &in)
+	decodeOptional(r, &in) // no body = test every server
 	ids := in.IDs
 	if len(ids) == 0 {
 		ids = nil
@@ -563,9 +650,10 @@ func (s *Server) addSub(name, u string) error {
 	})
 }
 
+var hostOfRe = regexp.MustCompile(`^https?://([^/:]+)`)
+
 func hostOf(u string) string {
-	re := regexp.MustCompile(`^https?://([^/:]+)`)
-	if m := re.FindStringSubmatch(u); m != nil {
+	if m := hostOfRe.FindStringSubmatch(u); m != nil {
 		return m[1]
 	}
 	return u
@@ -620,6 +708,8 @@ func (s *Server) proxyDeleteSub(w http.ResponseWriter, r *http.Request) {
 		for _, sv := range c.Proxy.Servers {
 			if sv.SubID != id {
 				kept = append(kept, sv)
+			} else if sv.ID == c.Proxy.PreferredID {
+				c.Proxy.PreferredID = "" // it goes with its subscription
 			}
 		}
 		c.Proxy.Servers = kept
@@ -644,16 +734,20 @@ func (s *Server) deviceInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	days := s.core.Devices.Usage(mac, 30)
+	today := devices.DayUsage{Day: env.Now().Format("2006-01-02")}
+	if len(days) > 0 {
+		today = days[len(days)-1]
+	}
 	md, mu := s.core.Devices.MonthUsage(mac)
 	ip := s.core.Devices.IPs()[mac]
 	writeJSON(w, map[string]any{
 		"days":        days,
-		"today":       days[len(days)-1],
+		"today":       today,
 		"month":       map[string]uint64{"down": md, "up": mu},
 		"staticIp":    devices.StaticIP(mac),
 		"connections": devices.Connections(ip),
 		"sites":       len(s.core.Sites.Sites(mac)),
-		"firstSeen":   s.core.Store.Get().Devices[mac].FirstSeen,
+		"firstSeen":   s.core.Store.View().Devices[mac].FirstSeen,
 	})
 }
 
@@ -664,7 +758,7 @@ func (s *Server) deviceWake(w http.ResponseWriter, r *http.Request) {
 func (s *Server) sitesGet(w http.ResponseWriter, r *http.Request) {
 	mac := strings.ToLower(r.URL.Query().Get("mac"))
 	writeJSON(w, map[string]any{
-		"enabled": s.core.Store.Get().DNS.LogSites,
+		"enabled": s.core.Store.View().DNS.LogSites,
 		"since":   s.core.Sites.Since(),
 		"sites":   s.core.Sites.Sites(mac),
 		"counts":  s.core.Sites.Counts(),
@@ -725,8 +819,10 @@ func (s *Server) deviceSet(w http.ResponseWriter, r *http.Request) {
 			switch k {
 			case "name":
 				err = json.Unmarshal(v, &d.Name)
-				if len(d.Name) > 64 {
-					d.Name = d.Name[:64]
+				// By letters, not bytes: a cut inside a Persian letter
+				// left a broken character at the end of the name.
+				if r := []rune(d.Name); len(r) > 64 {
+					d.Name = string(r[:64])
 				}
 			case "type":
 				err = json.Unmarshal(v, &d.Type)
@@ -756,7 +852,7 @@ func (s *Server) deviceSet(w http.ResponseWriter, r *http.Request) {
 var hhmm = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)
 
 func (s *Server) schedulesGet(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, s.core.Store.Get().Schedules)
+	writeJSON(w, s.core.Store.View().Schedules)
 }
 
 func (s *Server) scheduleSave(w http.ResponseWriter, r *http.Request) {
@@ -818,7 +914,7 @@ func (s *Server) wifiGet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"bands": st.Bands, "guest": st.Guest, "country": st.Country, "smartWifi": s.core.Store.Get().SmartWiFi})
+	writeJSON(w, map[string]any{"bands": st.Bands, "guest": st.Guest, "country": st.Country, "smartWifi": s.core.Store.View().SmartWiFi})
 }
 
 func (s *Server) wifiSetBand(w http.ResponseWriter, r *http.Request) {
@@ -864,7 +960,7 @@ func (s *Server) speedStart(w http.ResponseWriter, r *http.Request) {
 		Via    string           `json:"via"`
 		Server core.SpeedServer `json:"server"`
 	}
-	decode(w, r, &in)
+	decodeOptional(r, &in) // no body = direct test on the default server
 	tunnel := in.Via == "tunnel" && s.core.Proxy.Mode() == proxy.ModeConnected
 	if in.Via == "tunnel" && !tunnel {
 		writeErr(w, http.StatusBadRequest, "the tunnel is not connected")
@@ -894,13 +990,15 @@ func (s *Server) speedHistory(w http.ResponseWriter, r *http.Request) {
 // ---- dns ----
 
 func (s *Server) dnsGet(w http.ResponseWriter, r *http.Request) {
-	cfg := s.core.Store.Get()
+	cfg := s.core.Store.View()
+	used, ignored := s.core.ISPDNS()
 	writeJSON(w, map[string]any{
 		"config":      cfg.DNS,
 		"providers":   proxy.Providers(),
 		"listUpdated": proxy.ProvidersUpdated(),
 		"tunnel":      s.core.Proxy.UseTunnelDNS(),
-		"isp":         s.core.Sampler.WAN().DNS,
+		"isp":         used,
+		"ispIgnored":  ignored, // offered by the line but foreign, so not used
 		"lockWan":     cfg.LockWAN,
 	})
 }
@@ -919,8 +1017,15 @@ func (s *Server) dnsUpdateList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) dnsSet(w http.ResponseWriter, r *http.Request) {
-	var in config.DNS
-	if !decode(w, r, &in) {
+	var raw json.RawMessage
+	if !decode(w, r, &raw) {
+		return
+	}
+	// Only the fields sent change: a page with an older copy must not undo
+	// options changed elsewhere (the site log, client DNS ...).
+	in := s.core.Store.Get().DNS
+	if err := json.Unmarshal(raw, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request: "+err.Error())
 		return
 	}
 	if in.Provider != "custom" && proxy.FindProvider(in.Provider) == nil {

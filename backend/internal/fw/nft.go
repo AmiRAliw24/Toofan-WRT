@@ -3,9 +3,9 @@
 package fw
 
 import (
-	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,9 +19,15 @@ const (
 	DirectMark = 0x100
 	// IranBlockMark tags LAN packets for Iranian IPs when they are blocked.
 	IranBlockMark = 0x200
-	Table         = "toofanwrt"
-	ProxyMark     = 1
-	RouteTable    = 100
+	// QUICMark tags LAN QUIC (UDP 443) that would enter the tunnel; it is
+	// refused in forward so apps switch to TCP at once.
+	QUICMark   = 0x400
+	Table      = "toofanwrt"
+	ProxyMark  = 1
+	RouteTable = 100
+	// synLimit caps new TCP connections into the tunnel per second (all
+	// devices together); a busy home network opens well under this.
+	synLimit = 300
 )
 
 type DeviceRule struct {
@@ -78,6 +84,12 @@ type Plan struct {
 	// router, so the DNS chosen in the panel applies to devices that have
 	// their own DNS set (8.8.8.8 on a phone, a PC's adapter settings …).
 	ForceDNS bool
+	// BlockQUIC refuses QUIC (UDP 443) that TProxy would capture.
+	BlockQUIC bool
+	// DeviceSyn caps the new TCP connections one device may open into the
+	// tunnel per second (0 = no such cap), so one PC reopening hundreds at
+	// once waits its turn instead of cutting everybody off.
+	DeviceSyn int
 }
 
 var privateNets = []string{
@@ -115,6 +127,11 @@ func Render(p Plan) string {
 	b.WriteString(set("bypass_mac", "ether_addr", false, p.BypassMACs))
 	b.WriteString(set("block_mac", "ether_addr", false, p.BlockMACs))
 
+	perDevice := p.TProxy && p.DeviceSyn > 0 && len(p.LANIfaces) > 0
+	if perDevice {
+		b.WriteString("\tset syn_src {\n\t\ttype ipv4_addr\n\t\tsize 1024\n\t\tflags dynamic,timeout\n\t\ttimeout 1m\n\t}\n")
+	}
+
 	all := p.AllIfaces
 	if len(all) == 0 {
 		all = p.LANIfaces
@@ -125,6 +142,13 @@ func Render(p Plan) string {
 	b.WriteString("\tchain guard {\n\t\ttype filter hook prerouting priority mangle - 10; policy accept;\n")
 	if len(all) > 0 {
 		fmt.Fprintf(&b, "\t\tiifname != %s return\n", allIf)
+		if p.TProxy {
+			// A client dialling Xray's own capture port would be forwarded
+			// to that same address and port, which is Xray again: an endless
+			// loop on every core. Captured traffic keeps its own address,
+			// so nothing legitimate matches.
+			fmt.Fprintf(&b, "\t\tfib daddr type local meta l4proto { tcp, udp } th dport %d drop\n", p.TProxyPort)
+		}
 		b.WriteString("\t\tudp dport { 67, 68 } accept\n")
 		b.WriteString("\t\tether saddr @block_mac drop\n")
 		for _, s := range p.Schedules {
@@ -184,10 +208,27 @@ func Render(p Plan) string {
 			b.WriteString("\t\tip daddr @iran4 return\n")
 		}
 		if p.TProxy {
+			if p.BlockQUIC {
+				fmt.Fprintf(&b, "\t\tudp dport 443 meta mark set meta mark | 0x%x return\n", QUICMark)
+			}
+			// A storm of new connections (every app retrying at once when
+			// the line or server drops) must not spin Xray: past the limit
+			// a SYN is dropped, so apps back off on their own timers (1, 2,
+			// 4 s …) instead of retrying the instant Xray resets them.
+			if perDevice {
+				fmt.Fprintf(&b, "\t\ttcp flags & (fin | syn | rst | ack) == syn update @syn_src { ip saddr limit rate over %d/second burst %d packets } drop\n", p.DeviceSyn, 5*p.DeviceSyn)
+			}
+			fmt.Fprintf(&b, "\t\ttcp flags & (fin | syn | rst | ack) == syn limit rate over %d/second burst %d packets drop\n", synLimit, 2*synLimit)
 			fmt.Fprintf(&b, "\t\tmeta l4proto { tcp, udp } meta mark set %d tproxy ip to 127.0.0.1:%d accept\n", ProxyMark, p.TProxyPort)
 		}
 	}
 	b.WriteString("\t}\n")
+	if p.TProxy && p.BlockQUIC && len(p.LANIfaces) > 0 {
+		// Port unreachable makes browsers fall back to TCP immediately.
+		b.WriteString("\tchain quic_block {\n\t\ttype filter hook forward priority filter - 5; policy accept;\n")
+		fmt.Fprintf(&b, "\t\tmeta mark & 0x%x == 0x%x reject with icmpx type port-unreachable\n", QUICMark, QUICMark)
+		b.WriteString("\t}\n")
+	}
 	if block {
 		b.WriteString("\tchain iran_block {\n\t\ttype filter hook forward priority filter - 5; policy accept;\n")
 		fmt.Fprintf(&b, "\t\tmeta mark & 0x%x == 0x%x meta l4proto tcp reject with tcp reset\n", IranBlockMark, IranBlockMark)
@@ -205,16 +246,25 @@ func Render(p Plan) string {
 
 	b.WriteString(renderBalance(p, all))
 
-	// Per-device byte counters: upload on ingress, download on egress.
+	b.WriteString(renderAcct(p.Devices))
+	b.WriteString("}\n")
+	return b.String()
+}
+
+// renderAcct renders the per-device byte counters (upload on ingress,
+// download on egress) and download limits. They are the only part that
+// changes whenever a device comes or goes, so Apply can replace just them.
+func renderAcct(devs []DeviceRule) string {
+	var b strings.Builder
 	b.WriteString("\tchain acct_up {\n\t\ttype filter hook prerouting priority mangle - 20; policy accept;\n")
-	for _, d := range p.Devices {
+	for _, d := range devs {
 		if d.IP != "" {
 			fmt.Fprintf(&b, "\t\tip saddr %s ip daddr != @private4 counter comment \"u %s\"\n", d.IP, d.IP)
 		}
 	}
 	b.WriteString("\t}\n")
 	b.WriteString("\tchain acct_down {\n\t\ttype filter hook postrouting priority mangle; policy accept;\n")
-	for _, d := range p.Devices {
+	for _, d := range devs {
 		if d.IP == "" {
 			continue
 		}
@@ -225,8 +275,13 @@ func Render(p Plan) string {
 		fmt.Fprintf(&b, "\t\tip daddr %s ip saddr != @private4 counter comment \"d %s\"\n", d.IP, d.IP)
 	}
 	b.WriteString("\t}\n")
-	b.WriteString("}\n")
 	return b.String()
+}
+
+// renderAcctUpdate swaps only the accounting chains, in one transaction.
+func renderAcctUpdate(devs []DeviceRule) string {
+	return fmt.Sprintf("flush chain inet %s acct_up\nflush chain inet %s acct_down\ntable inet %s {\n%s}\n",
+		Table, Table, Table, renderAcct(devs))
 }
 
 func dedupe(xs []string) []string {
@@ -298,19 +353,75 @@ func BridgeSupported() bool {
 	return bridgeOK
 }
 
-// Apply loads the plan and makes sure policy routing for TProxy exists.
+var (
+	applyMu  sync.Mutex
+	lastBase string // the table without its accounting chains, as last loaded
+	lastAcct string
+	// lastBridge is the bridge table as last loaded.
+	lastBridge string
+)
+
+// Apply loads the plan. Reloading the whole table is costly (the Iranian
+// set alone has thousands of ranges to merge), so it happens only when
+// something besides the device list changed: a device joining or leaving
+// just swaps the accounting chains, and an unchanged plan does nothing.
 func Apply(p Plan) error {
-	script := Render(p)
 	if env.Mock {
 		return nil
 	}
-	if _, err := env.RunInput(20*time.Second, script, "nft", "-f", "-"); err != nil {
-		return err
+	applyMu.Lock()
+	defer applyMu.Unlock()
+	// The base key keeps the devices with an upload limit: those rules live
+	// in the guard chain, outside the accounting chains.
+	devs := p.Devices
+	var limited []DeviceRule
+	for _, d := range devs {
+		if d.UpKbps > 0 && d.IP != "" {
+			limited = append(limited, d)
+		}
+	}
+	p.Devices = limited
+	base := Render(p)
+	acct := renderAcct(devs)
+	p.Devices = devs
+	switch {
+	case base == lastBase && acct == lastAcct && Exists():
+		// unchanged
+	case base == lastBase && Exists():
+		if _, err := env.RunInput(10*time.Second, renderAcctUpdate(devs), "nft", "-f", "-"); err != nil {
+			lastBase = ""
+			return err
+		}
+		lastAcct = acct
+	default:
+		_, err := env.RunInput(20*time.Second, Render(p), "nft", "-f", "-")
+		if err != nil && p.DeviceSyn > 0 {
+			// A kernel without per-device limits still gets the rest.
+			env.Logf("per-device connection limit unavailable: %v", err)
+			p.DeviceSyn = 0
+			_, err = env.RunInput(20*time.Second, Render(p), "nft", "-f", "-")
+		}
+		if err != nil {
+			lastBase, lastAcct = "", ""
+			return err
+		}
+		lastBase, lastAcct = base, acct
 	}
 	if len(p.DirectNetdevs) > 0 || BridgeSupported() {
-		if _, err := env.RunInput(10*time.Second, RenderBridge(p), "nft", "-f", "-"); err != nil && len(p.DirectNetdevs) > 0 {
-			env.Logf("per-Wi-Fi routing needs kmod-nft-bridge: %v", err)
+		br := RenderBridge(p)
+		if br != lastBridge {
+			_, err := env.RunInput(10*time.Second, br, "nft", "-f", "-")
+			if err != nil && len(p.DirectNetdevs) > 0 {
+				env.Logf("per-Wi-Fi routing needs kmod-nft-bridge: %v", err)
+			}
+			lastBridge = ""
+			if err == nil {
+				lastBridge = br
+			}
 		}
+	}
+	if p.TProxy {
+		OpenTunnelInput()
 	}
 	ensurePolicyRoute()
 	return nil
@@ -329,6 +440,9 @@ func Remove() {
 	if env.Mock {
 		return
 	}
+	applyMu.Lock()
+	lastBase, lastAcct, lastBridge = "", "", ""
+	applyMu.Unlock()
 	env.Run(10*time.Second, "nft", "delete", "table", "inet", Table)
 	env.Run(10*time.Second, "nft", "delete", "table", "bridge", Table)
 }
@@ -339,55 +453,63 @@ func Exists() bool {
 	if env.Mock {
 		return true
 	}
-	_, err := env.Run(5*time.Second, "nft", "list", "table", "inet", Table)
+	// One small chain, not the whole table: listing the Iranian set alone
+	// prints thousands of lines.
+	_, err := env.Run(5*time.Second, "nft", "list", "chain", "inet", Table, "acct_up")
 	return err == nil
 }
 
-// Counters returns per-IP byte totals: up and down.
+// Counters returns per-IP byte totals: up and down. It runs every two
+// seconds, so it lists only the two accounting chains, as text: the old
+// JSON dump of the whole table (Iranian set included) and its parsing kept
+// a CPU core busy on small routers.
 func Counters() (up, down map[string]uint64, err error) {
 	up, down = map[string]uint64{}, map[string]uint64{}
 	if env.Mock {
 		return
 	}
-	out, err := env.Run(10*time.Second, "nft", "-j", "list", "table", "inet", Table)
-	if err != nil {
-		return
-	}
-	var doc struct {
-		Nftables []struct {
-			Rule *struct {
-				Comment string            `json:"comment"`
-				Expr    []json.RawMessage `json:"expr"`
-			} `json:"rule"`
-		} `json:"nftables"`
-	}
-	if err = json.Unmarshal([]byte(out), &doc); err != nil {
-		return
-	}
-	for _, it := range doc.Nftables {
-		if it.Rule == nil || it.Rule.Comment == "" {
+	// Listed one chain per call: "list" commands fed through "nft -f"
+	// print nothing on some nft builds, which left every device at 0.
+	for _, ch := range []string{"acct_up", "acct_down"} {
+		out, e := env.Run(10*time.Second, "nft", "list", "chain", "inet", Table, ch)
+		if e != nil {
+			err = e
 			continue
 		}
-		dir, ip, ok := strings.Cut(it.Rule.Comment, " ")
+		parseCounters(out, up, down)
+	}
+	return
+}
+
+// parseCounters reads rules like
+//
+//	ip saddr 192.168.1.5 ip daddr != @private4 counter packets 3 bytes 180 comment "u 192.168.1.5"
+func parseCounters(out string, up, down map[string]uint64) {
+	for _, line := range strings.Split(out, "\n") {
+		c := strings.Index(line, `comment "`)
+		bi := strings.Index(line, " bytes ")
+		if c < 0 || bi < 0 {
+			continue
+		}
+		dir, ip, ok := strings.Cut(strings.TrimSuffix(line[c+len(`comment "`):], `"`), " ")
 		if !ok {
 			continue
 		}
-		for _, e := range it.Rule.Expr {
-			var c struct {
-				Counter *struct {
-					Bytes uint64 `json:"bytes"`
-				} `json:"counter"`
-			}
-			if json.Unmarshal(e, &c) == nil && c.Counter != nil {
-				if dir == "u" {
-					up[ip] = c.Counter.Bytes
-				} else {
-					down[ip] = c.Counter.Bytes
-				}
-			}
+		f := strings.Fields(line[bi+len(" bytes "):])
+		if len(f) == 0 {
+			continue
+		}
+		n, perr := strconv.ParseUint(f[0], 10, 64)
+		if perr != nil {
+			continue
+		}
+		switch dir {
+		case "u":
+			up[ip] = n
+		case "d":
+			down[ip] = n
 		}
 	}
-	return
 }
 
 // pickMap spreads 0..total-1 over the healthy links by weight, as an nft
@@ -447,6 +569,7 @@ func renderBalance(p Plan, all []string) string {
 		fmt.Fprintf(&b, "\t\tiifname != { %s } return\n", quoteList(all))
 		fmt.Fprintf(&b, "\t\tmeta mark 0x%x return\n", ProxyMark)
 		fmt.Fprintf(&b, "\t\tmeta mark and 0x%x == 0x%x return\n", IranBlockMark, IranBlockMark)
+		fmt.Fprintf(&b, "\t\tmeta mark and 0x%x == 0x%x return\n", QUICMark, QUICMark)
 		b.WriteString("\t\tip daddr @private4 return\n")
 		b.WriteString("\t\tfib daddr type local return\n")
 		if total > 0 {

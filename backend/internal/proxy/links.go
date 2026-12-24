@@ -35,9 +35,8 @@ func ParseLinks(text string) (servers []config.Server, bad []string) {
 			text = string(dec)
 		}
 	}
-	for _, line := range strings.FieldsFunc(text, func(r rune) bool { return r == '\n' || r == '\r' || r == ' ' }) {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+	for _, line := range splitLinks(text) {
+		if strings.HasPrefix(line, "#") {
 			continue
 		}
 		s, err := ParseLink(line)
@@ -50,9 +49,28 @@ func ParseLinks(text string) (servers []config.Server, bad []string) {
 	return
 }
 
+// splitLinks cuts pasted text into links: one per line, or several on a
+// line separated by spaces. Words after a link's "#name" that are not links
+// themselves belong to that name (an unencoded space: "vless://…#My Server").
+func splitLinks(text string) []string {
+	var out []string
+	for _, line := range strings.FieldsFunc(text, func(r rune) bool { return r == '\n' || r == '\r' }) {
+		inName := false
+		for _, w := range strings.Fields(line) {
+			if inName && !strings.Contains(w, "://") {
+				out[len(out)-1] += " " + w
+				continue
+			}
+			out = append(out, w)
+			inName = strings.Contains(w, "://") && strings.Contains(w, "#")
+		}
+	}
+	return out
+}
+
 func short(s string) string {
-	if len(s) > 48 {
-		return s[:48] + "…"
+	if r := []rune(s); len(r) > 48 {
+		return string(r[:48]) + "…"
 	}
 	return s
 }
@@ -301,6 +319,10 @@ func parseSS(link string) (*XOutbound, string, error) {
 	if method == "" || pw == "" {
 		return nil, "", errors.New("missing method or password")
 	}
+	if u.Query().Get("plugin") != "" {
+		// obfs / v2ray-plugin need a separate program that Xray does not have.
+		return nil, "", errors.New("shadowsocks plugins (obfs, v2ray-plugin) are not supported")
+	}
 	ob := &XOutbound{
 		Protocol: "shadowsocks",
 		Settings: map[string]any{"servers": []any{map[string]any{
@@ -341,7 +363,8 @@ func streamFromQuery(q url.Values, host string) (*StreamSettings, error) {
 		}
 		ss.WSSettings = ws
 	case "grpc":
-		g := map[string]any{"serviceName": q.Get("serviceName")}
+		// Some panels put the service name in "path".
+		g := map[string]any{"serviceName": def(q.Get("serviceName"), strings.TrimPrefix(path, "/"))}
 		if q.Get("mode") == "multi" {
 			g["multiMode"] = true
 		}

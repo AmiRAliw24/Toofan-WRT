@@ -61,14 +61,23 @@ func (t *Tracker) Run() {
 	tk := time.NewTicker(2 * time.Second)
 	n := 0
 	for {
+		// Sample first: a newly found device makes the firewall start its
+		// counters over, and what they held must be counted by then.
+		if sampleDue(n, env.Watched() || env.Mock) {
+			t.sampleTraffic()
+		}
 		if n%5 == 0 || env.Mock {
 			t.discover()
 		}
-		t.sampleTraffic()
 		n++
 		<-tk.C
 	}
 }
+
+// sampleDue: reading the per-device counters starts an nft process, so with
+// nobody watching it is done every 10 s, only to keep the daily usage; the
+// counters add up in between.
+func sampleDue(tick int, watched bool) bool { return watched || tick%5 == 0 }
 
 func (t *Tracker) List() []Device {
 	t.mu.RLock()
@@ -254,7 +263,7 @@ func (t *Tracker) sampleTraffic() {
 				d.UpBps = base / 6 * rand.Float64()
 				d.DownTotal += uint64(d.DownBps * 2)
 				d.UpTotal += uint64(d.UpBps * 2)
-				t.usage.add(d.MAC, uint64(d.DownBps*2), uint64(d.UpBps*2), time.Now())
+				t.usage.add(d.MAC, uint64(d.DownBps*2), uint64(d.UpBps*2), env.Now())
 			}
 		}
 		t.mu.Unlock()
@@ -264,12 +273,15 @@ func (t *Tracker) sampleTraffic() {
 	if err != nil {
 		return
 	}
-	now := time.Now()
+	now := env.Now()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	sec := now.Sub(t.prevAt).Seconds()
 	for _, d := range t.devs {
-		if d.IP == "" {
+		if d.IP == "" || !d.Online {
+			// An offline device keeps its last address, which DHCP may have
+			// handed to another device: its traffic is not this one's.
+			d.UpBps, d.DownBps = 0, 0
 			continue
 		}
 		u, dw := up[d.IP], dn[d.IP]

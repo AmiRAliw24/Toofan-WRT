@@ -71,7 +71,7 @@ func (s *Server) geoGet(w http.ResponseWriter, r *http.Request) {
 		"downloaded": geo.Downloaded(),
 		"meta":       geo.LoadMeta(),
 		"job":        geo.CurrentJob(),
-		"autoUpdate": s.core.Store.Get().Geo.AutoUpdate,
+		"autoUpdate": s.core.Store.View().Geo.AutoUpdate,
 		"assetDir":   geo.AssetDir(),
 	})
 }

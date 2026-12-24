@@ -17,7 +17,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"toofanwrt/internal/env"
@@ -84,6 +83,9 @@ func (u *Updater) set(state, errMsg, target string) {
 	u.mu.Unlock()
 }
 
+// Begin marks the download as started, clearing an earlier failure.
+func (u *Updater) Begin(m Manifest) { u.set("downloading", "", m.Version) }
+
 func (u *Updater) Busy() bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -146,7 +148,7 @@ func (u *Updater) Apply(tarball string) error {
 	cmd := exec.Command("/bin/sh", guard, newVer, u.Version, fmt.Sprint(u.Port), workDir)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	// Own session: the guard must outlive this process, which it restarts.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	env.Detach(cmd)
 	if err := cmd.Start(); err != nil {
 		return fail(err)
 	}
@@ -186,7 +188,7 @@ rm -rf "$DIR/toofanwrt"
 `
 
 func (u *Updater) client(viaTunnel bool) *http.Client {
-	tr := &http.Transport{}
+	tr := &http.Transport{DisableKeepAlives: true} // one-off client: no idle connections left behind
 	if viaTunnel && u.SocksPort > 0 {
 		pu, _ := url.Parse(fmt.Sprintf("socks5h://127.0.0.1:%d", u.SocksPort))
 		tr.Proxy = http.ProxyURL(pu)

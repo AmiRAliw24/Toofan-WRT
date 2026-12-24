@@ -107,6 +107,11 @@ func sanitizeOVPN(conf string) string {
 		"up": true, "down": true, "script-security": true, "dev": true, "dev-type": true,
 		"auth-user-pass": true, "route-up": true, "ipchange": true, "block-outside-dns": true,
 		"daemon": true, "log": true, "log-append": true, "status": true,
+		// Code, files and control channels a profile has no business with.
+		"plugin": true, "management": true, "config": true, "cd": true, "chroot": true,
+		"writepid": true, "iproute": true, "tls-verify": true, "learn-address": true,
+		"route-pre-down": true, "client-connect": true, "client-disconnect": true,
+		"auth-user-pass-verify": true, "setenv": true, "setenv-safe": true,
 	}
 	for _, line := range strings.Split(conf, "\n") {
 		f := strings.Fields(strings.TrimSpace(line))
@@ -144,7 +149,7 @@ func (m *Manager) startOpenVPN(id string) error {
 		return errors.New("openvpn is not installed (package openvpn-mbedtls)")
 	}
 	var prof *config.OpenVPNProfile
-	for _, p := range m.Store.Get().Proxy.OpenVPN {
+	for _, p := range m.Store.View().Proxy.OpenVPN {
 		if p.ID == id {
 			p := p
 			prof = &p

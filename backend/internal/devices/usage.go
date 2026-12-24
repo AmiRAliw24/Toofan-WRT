@@ -92,13 +92,13 @@ func (u *usage) saveLocked(now time.Time) {
 // Save flushes pending counts (on shutdown).
 func (t *Tracker) SaveUsage() {
 	t.usage.mu.Lock()
-	t.usage.saveLocked(time.Now())
+	t.usage.saveLocked(env.Now())
 	t.usage.mu.Unlock()
 }
 
 // Usage returns a device's daily traffic for the last n days, oldest first.
 func (t *Tracker) Usage(mac string, n int) []DayUsage {
-	now := time.Now()
+	now := env.Now()
 	t.usage.mu.Lock()
 	defer t.usage.mu.Unlock()
 	if env.Mock && len(t.usage.days[mac]) < 3 {
@@ -123,7 +123,7 @@ func (t *Tracker) Usage(mac string, n int) []DayUsage {
 
 // MonthUsage sums the current calendar month.
 func (t *Tracker) MonthUsage(mac string) (down, up uint64) {
-	prefix := time.Now().Format("2006-01-")
+	prefix := env.Now().Format("2006-01-")
 	t.usage.mu.Lock()
 	defer t.usage.mu.Unlock()
 	days := make([]string, 0)

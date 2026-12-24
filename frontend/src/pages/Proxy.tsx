@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   Check, FileUp, Gauge, Link2, ListChecks, Plus, Power, RefreshCw, ScrollText, Server as ServerIcon, ShieldCheck,
-  ShieldHalf, Split, Star, Trash2, Wand2, Zap, Globe2, Users, Timer, Ban, Cpu,
+  ShieldHalf, Split, Lock, Router, Star, Trash2, Wand2, Zap, Globe2, Users, Timer, Ban, Cpu,
 } from 'lucide-preact';
 import { del, get, post, usePoll, type IranMode, type ProxyConfig, type ProxyStatus, type Server } from '../api';
 import { onRefresh, overview } from '../app';
 import { L, ago, lang, num } from '../i18n';
-import { Badge, Btn, Card, CardHead, Empty, Field, PageHead, Password, Seg, Setting, Skeleton, Tabs, Toggle, confirmDialog, latClass, run, toast } from '../ui';
+import { errText } from '../errors';
+import { Badge, Btn, Card, CardHead, Empty, Field, PageHead, Password, Seg, Setting, Skeleton, Tabs, Toggle, confirmDialog, latClass, run, toast, press } from '../ui';
 import { modeInfo } from './Home';
 import { CoresTab } from './Cores';
+import { CountryChip, Mark, Orb } from '../icons';
+import { Pipe } from '../netmap';
 
 type Tab = 'servers' | 'protection' | 'core' | 'log';
 
@@ -49,9 +52,10 @@ function StatusCard({ d, reload }: { d: ProxyResp; reload: () => void }) {
     reload();
   };
   return (
-    <Card class={'hero' + (m.tone === 'bad' ? ' bad' : m.tone === 'warn' ? ' warn' : '')}>
+    <Card class={'hero tone-' + m.tone}>
+      <div class="hero-glow" aria-hidden="true" />
       <div class="hero-main">
-        <div class={'status-ring ' + (m.tone === 'ok' ? '' : m.tone)}>{m.icon}</div>
+        <Orb tone={m.tone} size={76} busy={['connecting', 'waiting', 'degraded'].includes(st.mode)} icon={m.icon} label={m.title} />
         <div class="grow">
           <h2 class="hero-title">{on ? m.title : L('فیلترشکن خاموش است', 'Proxy is off')}</h2>
           <div class="muted small row wrap" style="gap:6px">
@@ -66,13 +70,31 @@ function StatusCard({ d, reload }: { d: ProxyResp; reload: () => void }) {
               <span>{L('همهٔ دستگاه‌ها مستقیم به اینترنت وصل‌اند', 'All devices go direct')}</span>
             )}
           </div>
-          {on && st.lastError && st.mode !== 'connected' && <div class="small" style="color:var(--danger-strong);margin-top:4px">{st.lastError}</div>}
+          {on && st.lastError && st.mode !== 'connected' && st.mode !== 'waiting' && <div class="small" style="color:var(--danger-strong);margin-top:4px">{st.lastError}</div>}
         </div>
         <Btn kind={on ? undefined : 'primary'} busy={busy} onClick={toggle}>
           <Power size={18} /> {on ? L('قطع اتصال', 'Disconnect') : L('اتصال', 'Connect')}
         </Btn>
       </div>
+      <TunnelView st={st} on={on} wanUp={wanUp} />
     </Card>
+  );
+}
+
+/** TunnelView: home, the closed pipe, and where it comes out. */
+function TunnelView({ st, on, wanUp }: { st: ProxyResp['status']; on: boolean; wanUp: boolean }) {
+  const o = overview.value;
+  const state = !on ? 'off' : !wanUp ? 'bad' : st.mode === 'connected' ? 'on' : ['connecting', 'degraded', 'waiting'].includes(st.mode) ? 'busy' : 'bad';
+  const bps = (o?.wan.rxBps || 0) + (o?.wan.txBps || 0);
+  return (
+    <div class="tunnel">
+      <div class="tunnel-end"><span class="nm-ic"><Router size={19} /></span><span class="truncate">{L('خانهٔ شما', 'Your home')}</span></div>
+      <Pipe tube state={state} pace={bps > 1e6 ? '1.1s' : bps > 1e5 ? '1.7s' : bps > 4e3 ? '2.6s' : '4.5s'}><Lock size={15} /></Pipe>
+      <div class="tunnel-end far">
+        {state === 'on' && o?.exit?.countryCode ? <CountryChip cc={o.exit.countryCode} size={38} /> : <span class="nm-ic"><Globe2 size={19} /></span>}
+        <span class="truncate" dir="auto">{state === 'on' && st.server ? st.server.name : L('اینترنت جهانی', 'The world')}</span>
+      </div>
+    </div>
   );
 }
 
@@ -114,7 +136,7 @@ function AddCard({ onAdded }: { onAdded: () => void }) {
       setText('');
       done();
     } catch (e: any) {
-      toast(e.message, true);
+      toast(errText(e.message), true);
     } finally {
       setBusy(false);
     }
@@ -132,7 +154,7 @@ function AddCard({ onAdded }: { onAdded: () => void }) {
     try {
       set(await readFile(accept));
     } catch (e: any) {
-      if (e.message !== 'no file') toast(e.message, true);
+      if (e.message !== 'no file') toast(errText(e.message), true);
     }
   };
   return (
@@ -147,24 +169,25 @@ function AddCard({ onAdded }: { onAdded: () => void }) {
       {kind === 'links' && (
         <div class="card-body stack" style="gap:12px">
           <div class="small muted">{L('لینک‌های vless، vmess، trojan، ss و wireguard یا آدرس اشتراک را بچسبانید؛ چند خط با هم هم می‌شود', 'Paste vless/vmess/trojan/ss/wireguard links or a subscription URL; multiple lines are fine')}</div>
-          <textarea class="textarea" rows={4} placeholder="vless://…  /  https://panel.example.com/sub/…" value={text}
+          <textarea class="textarea" rows={4} aria-label={L('لینک‌ها یا آدرس اشتراک', 'Links or subscription URL')} placeholder="vless://…  /  https://panel.example.com/sub/…" value={text}
             onInput={(e) => setText((e.target as HTMLTextAreaElement).value)} spellcheck={false} />
           <div class="row">
             <Btn kind="primary" busy={busy} disabled={!text.trim()} onClick={addLinks}><Plus size={18} />{L('افزودن', 'Add')}</Btn>
-            <Btn onClick={async () => {
+            {/* Browsers offer the clipboard only over HTTPS; elsewhere the button could never work. */}
+            {!!navigator.clipboard?.readText && <Btn onClick={async () => {
               try {
                 setText(await navigator.clipboard.readText());
               } catch {
                 toast(L('دسترسی به کلیپ‌بورد ممکن نیست؛ دستی بچسبانید', 'Clipboard not available; paste manually'), true);
               }
-            }}><Link2 size={17} />{L('چسباندن', 'Paste')}</Btn>
+            }}><Link2 size={17} />{L('چسباندن', 'Paste')}</Btn>}
           </div>
         </div>
       )}
       {kind === 'wg' && (
         <div class="card-body stack" style="gap:12px">
           <div class="small muted">{L('محتوای فایل .conf وایرگارد (یا WARP) را بچسبانید یا فایل را انتخاب کنید. وایرگارد داخل همان موتور اجرا می‌شود، پس تفکیک ایران و قطع اضطراری برایش هم کار می‌کند.', 'Paste a WireGuard (or WARP) .conf or pick the file. It runs inside the same engine, so Iran split and the kill switch apply too.')}</div>
-          <textarea class="textarea" rows={7} placeholder={'[Interface]\nPrivateKey = …\nAddress = …\n\n[Peer]\nPublicKey = …\nEndpoint = host:51820'} value={text}
+          <textarea class="textarea" rows={7} aria-label={L('فایل وایرگارد', 'WireGuard config')} placeholder={'[Interface]\nPrivateKey = …\nAddress = …\n\n[Peer]\nPublicKey = …\nEndpoint = host:51820'} value={text}
             onInput={(e) => setText((e.target as HTMLTextAreaElement).value)} spellcheck={false} />
           <div class="row">
             <Btn kind="primary" busy={busy} disabled={!text.includes('[Interface]')} onClick={addLinks}><Plus size={18} />{L('افزودن', 'Add')}</Btn>
@@ -176,7 +199,7 @@ function AddCard({ onAdded }: { onAdded: () => void }) {
         <div class="card-body stack" style="gap:12px">
           <div class="small muted">{L('فایل .ovpn را انتخاب کنید. تونل OpenVPN بدون دست زدن به مسیرهای روتر بالا می‌آید و ترافیک از همان مسیر هوشمند (تفکیک ایران، DNS امن، قطع اضطراری) به آن فرستاده می‌شود.', 'Pick an .ovpn file. The tunnel comes up without touching the router’s routes, and traffic is sent into it through the same smart path (Iran split, secure DNS, kill switch).')}</div>
           <div class="row wrap">
-            <Btn onClick={() => loadFile('.ovpn,.conf', (t) => setOvpn({ ...ovpn, config: t }))}><FileUp size={17} />{ovpn.config ? L('فایل انتخاب شد ✓', 'File loaded ✓') : L('انتخاب فایل .ovpn', 'Choose .ovpn file')}</Btn>
+            <Btn onClick={() => loadFile('.ovpn,.conf', (t) => setOvpn({ ...ovpn, config: t }))}>{ovpn.config ? <Mark ok size={17} /> : <FileUp size={17} />}{ovpn.config ? L('فایل انتخاب شد', 'File loaded') : L('انتخاب فایل .ovpn', 'Choose .ovpn file')}</Btn>
           </div>
           <div class="grid g3" style="gap:12px">
             <Field label={L('نام (اختیاری)', 'Name (optional)')}><input class="input" value={ovpn.name} onInput={(e) => setOvpn({ ...ovpn, name: (e.target as HTMLInputElement).value })} /></Field>
@@ -208,7 +231,7 @@ function Subscriptions({ d, reload }: { d: ProxyResp; reload: () => void }) {
         <div class="list-item">
           <div class="grow" style="min-width:0">
             <div class="row" style="gap:8px">
-              <b class="truncate">{s.name}</b>
+              <b class="truncate" dir="auto">{s.name}</b>
               <Badge tone={s.error ? 'danger' : 'ok'}>{L(`${num(s.count)} سرور`, `${s.count} servers`)}</Badge>
             </div>
             <div class="tiny faint truncate ltr" style="text-align:start">{s.url}</div>
@@ -251,7 +274,7 @@ function ServerList({ d, reload, setData }: { d: ProxyResp; reload: () => void; 
     try {
       await post('/proxy/test', ids ? { ids } : {});
     } catch (e: any) {
-      toast(e.message, true);
+      toast(errText(e.message), true);
       setTesting(new Set());
       return;
     }
@@ -296,10 +319,10 @@ function ServerList({ d, reload, setData }: { d: ProxyResp; reload: () => void; 
         <>
           {servers.length > 6 && (
             <div class="card-body" style="padding-bottom:12px">
-              <input class="input" placeholder={L('جستجوی سرور…', 'Search servers…')} value={filter} onInput={(e) => setFilter((e.target as HTMLInputElement).value)} />
+              <input class="input" placeholder={L('جستجوی سرور…', 'Search servers…')} aria-label={L('جستجوی سرور', 'Search servers')} value={filter} onInput={(e) => setFilter((e.target as HTMLInputElement).value)} />
             </div>
           )}
-          <div class={'srv' + (!pref ? ' active' : '')} onClick={() => post('/proxy/select', { id: '' }).then(reload)}>
+          <div class={'srv' + (!pref ? ' active' : '')} {...press(async () => { await run(() => post('/proxy/select', { id: '' })); reload(); }, 'radio', !pref)}>
             <span class="srv-radio" />
             <Wand2 size={18} class="faint" />
             <div class="grow">
@@ -308,11 +331,11 @@ function ServerList({ d, reload, setData }: { d: ProxyResp; reload: () => void; 
             </div>
           </div>
           {sorted.map((s) => (
-            <div class={'srv' + (s.id === pref ? ' active' : '')} onClick={() => select(s.id)}>
+            <div key={s.id} class={'srv srv-row' + (s.id === pref ? ' active' : '')} {...press(() => select(s.id), 'radio', s.id === pref)}>
               <span class="srv-radio" />
               <div class="grow" style="min-width:0">
                 <div class="row" style="gap:6px">
-                  <b class="truncate"><bdi>{s.name}</bdi></b>
+                  <b class="truncate" dir="auto">{s.name}</b>
                   {s.id === active && d.status.mode === 'connected' && <Badge tone="ok"><Check size={12} />{L('وصل', 'live')}</Badge>}
                   {s.id === pref && <Star size={14} style="color:var(--warn)" fill="currentColor" />}
                 </div>
@@ -368,7 +391,7 @@ function IranCard({ c, reload }: { c: ProxyConfig; reload: () => void }) {
       toast(L('ذخیره شد', 'Saved'));
     } catch (e: any) {
       setMode(prev);
-      toast(e.message, true);
+      toast(errText(e.message), true);
     }
     reload();
   };
@@ -432,6 +455,12 @@ function Protection({ d, reload }: { d: ProxyResp; reload: () => void }) {
             desc={L('مهمان‌ها هم از تونل استفاده کنند (پیش‌فرض خاموش)', 'Guest network also uses the tunnel (off by default)')}>
             <Toggle on={c.guestProxy} onChange={(v) => set('guestProxy', v)} />
           </Setting>
+          <Setting title={L('QUIC از داخل تونل', 'QUIC through the tunnel')}
+            desc={c.allowQUIC
+              ? L('روشن: QUIC (UDP 443) هم وارد تونل می‌شود؛ مصرف پردازندهٔ روتر بیشتر است', 'On: QUIC (UDP 443) also enters the tunnel; uses more router CPU')
+              : L('خاموش (پیشنهادی): برنامه‌ها فوراً به TCP برمی‌گردند؛ اتصال سریع‌تر و پردازندهٔ آزادتر', 'Off (recommended): apps switch to TCP at once; faster loading and a lighter CPU')}>
+            <Toggle on={!!c.allowQUIC} onChange={(v) => set('allowQUIC', v)} />
+          </Setting>
         </div>
       </Card>
       <Card>
@@ -472,8 +501,8 @@ function HealthSettings({ c, reload }: { c: ProxyConfig; reload: () => void }) {
     <>
       <Setting title={L('بررسی دوره‌ای سلامت تونل', 'Periodic tunnel check')}
         desc={on
-          ? L(`هر ${label(iv)} یک درخواست کوچک از داخل تونل فرستاده می‌شود؛ اگر جواب نیامد، خودش وصل می‌کند یا سرور را عوض می‌کند.`, `Every ${label(iv)} a small request goes through the tunnel; if it fails, it reconnects or switches server.`)
-          : L('خاموش: تونل فقط بعد از هر اتصال یک بار بررسی می‌شود و جابه‌جایی خودکار سرور هنگام قطعی انجام نمی‌شود. اگر موتور از کار بیفتد، باز هم خودکار روشن می‌شود.', 'Off: the tunnel is checked once after each connect; no automatic server switch on outages. A crashed engine is still restarted.')}>
+          ? L(`هر ${label(iv)} یک درخواست کوچک از داخل تونل فرستاده می‌شود؛ اگر جواب نیامد ۲۰ ثانیه بعد دوباره امتحان می‌کند، بعد خودش وصل می‌کند و اگر درست نشد یا زود دوباره قطع شد سرور را عوض می‌کند.`, `Every ${label(iv)} a small request goes through the tunnel; if it fails it is repeated after 20 s, then the tunnel reconnects, and if that does not help or it soon drops again, the server is switched.`)
+          : L('کم‌مصرف: تونل فقط هر ۲ دقیقه یک بار بررسی می‌شود، پس قطعی دیرتر تشخیص داده می‌شود. ترمیم و جابه‌جایی خودکار سرور همچنان کار می‌کند.', 'Low use: the tunnel is only checked every 2 minutes, so an outage is noticed later. Repair and automatic server switching still work.')}>
         <Toggle on={on} onChange={(v) => save({ healthCheck: v })} />
       </Setting>
       {on && (
@@ -493,7 +522,10 @@ function HealthSettings({ c, reload }: { c: ProxyConfig; reload: () => void }) {
 function Log({ d }: { d: ProxyResp }) {
   const [logs, setLogs] = useState('');
   useEffect(() => {
-    get<string>('/proxy/logs').then(setLogs).catch(() => {});
+    const load = () => get<string>('/proxy/logs').then(setLogs).catch(() => {});
+    load();
+    const t = setInterval(() => { if (!document.hidden) load(); }, 5000);
+    return () => clearInterval(t);
   }, []);
   const evs = [...d.status.events].reverse();
   return (
@@ -521,13 +553,13 @@ function Log({ d }: { d: ProxyResp }) {
 
 export function Proxy() {
   const [tab, setTab] = useState<Tab>('servers');
-  const { data, reload, setData } = usePoll<ProxyResp>('/proxy', 4000);
+  const { data, error, reload, setData } = usePoll<ProxyResp>('/proxy', 4000);
   lang.value;
   useEffect(() => onRefresh(reload), [reload]);
   return (
     <div class="stack">
-      <PageHead title={L('اینترنت آزاد', 'Free internet')} sub={L('سرور را یک بار روی روتر وارد کنید تا همهٔ دستگاه‌های خانه بدون هیچ برنامه‌ای از آن استفاده کنند', 'Set up your server once on the router and every device at home uses it without any app')} />
-      {!data ? <Skeleton h={140} /> : <StatusCard d={data} reload={reload} />}
+      <PageHead art="proxy" title={L('اینترنت آزاد', 'Free internet')} sub={L('سرور را یک بار روی روتر وارد کنید تا همهٔ دستگاه‌های خانه بدون هیچ برنامه‌ای از آن استفاده کنند', 'Set up your server once on the router and every device at home uses it without any app')} />
+      {!data ? <Card><Skeleton h={140} error={error} retry={reload} /></Card> : <StatusCard d={data} reload={reload} />}
       <Tabs value={tab} onChange={setTab} items={[
         { id: 'servers', label: L('سرورها', 'Servers'), icon: <Globe2 size={17} /> },
         { id: 'protection', label: L('محافظت', 'Protection'), icon: <ShieldCheck size={17} /> },

@@ -2,6 +2,7 @@
 package uci
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -42,6 +43,21 @@ type Batch struct {
 	deletes []string
 	lines   []string
 	commits map[string]bool
+	err     error
+}
+
+// unsafe reports text that would break out of one "uci batch" line: a
+// newline in an SSID or a password would start a command of its own.
+func unsafe(s string) bool { return strings.ContainsAny(s, "\n\r\x00") }
+
+var errUnsafe = errors.New("a value contains a line break or a NUL character")
+
+func (b *Batch) check(parts ...string) {
+	for _, p := range parts {
+		if unsafe(p) {
+			b.err = errUnsafe
+		}
+	}
 }
 
 func NewBatch() *Batch { return &Batch{commits: map[string]bool{}} }
@@ -54,6 +70,7 @@ func (b *Batch) track(key string) {
 }
 
 func (b *Batch) Set(key, value string) *Batch {
+	b.check(key, value)
 	b.lines = append(b.lines, fmt.Sprintf("set %s=%s", key, quote(value)))
 	b.track(key)
 	return b
@@ -61,12 +78,14 @@ func (b *Batch) Set(key, value string) *Batch {
 
 // Delete removes key before any Set/AddList of this batch is applied.
 func (b *Batch) Delete(key string) *Batch {
+	b.check(key)
 	b.deletes = append(b.deletes, key)
 	b.track(key)
 	return b
 }
 
 func (b *Batch) AddList(key, value string) *Batch {
+	b.check(key, value)
 	b.lines = append(b.lines, fmt.Sprintf("add_list %s=%s", key, quote(value)))
 	b.track(key)
 	return b
@@ -75,6 +94,9 @@ func (b *Batch) AddList(key, value string) *Batch {
 func (b *Batch) Empty() bool { return len(b.lines) == 0 && len(b.deletes) == 0 }
 
 func (b *Batch) Commit() error {
+	if b.err != nil {
+		return b.err
+	}
 	if b.Empty() {
 		return nil
 	}

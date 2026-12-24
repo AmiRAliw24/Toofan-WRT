@@ -100,7 +100,7 @@ func (b *Bloat) run(socksPort int) {
 	idle := sampleRTT(target, 10, nil)
 	b.set(func(r *BloatResult) { r.IdleMs, r.Phase = idle, "load" })
 
-	tr := &http.Transport{}
+	tr := &http.Transport{DisableKeepAlives: true} // one-off client: no idle connections left behind
 	if socksPort > 0 {
 		pu, _ := url.Parse(fmt.Sprintf("socks5h://127.0.0.1:%d", socksPort))
 		tr.Proxy = http.ProxyURL(pu)
@@ -152,7 +152,14 @@ func (b *Bloat) run(socksPort int) {
 	mu.Lock()
 	mbps := float64(total) * 8 / time.Since(start).Seconds() / 1e6
 	mu.Unlock()
-	go wg.Wait()
+	go func() { wg.Wait(); tr.CloseIdleConnections() }()
+	if loaded < 0 || idle < 0 {
+		// No handshake succeeded: a grade from -1 would read as "A+".
+		b.set(func(r *BloatResult) {
+			r.Running, r.Phase, r.Error = false, "error", "the latency target stopped answering during the test"
+		})
+		return
+	}
 	b.set(func(r *BloatResult) {
 		r.LoadedMs, r.DownMbps = loaded, float64(int(mbps*10))/10
 		r.Grade, r.Phase, r.Running = grade(loaded-r.IdleMs), "done", false

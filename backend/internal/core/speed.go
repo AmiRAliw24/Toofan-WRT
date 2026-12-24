@@ -287,6 +287,7 @@ func (s *SpeedTest) run(viaTunnel bool, srv SpeedServer, abort <-chan struct{}) 
 		return
 	}
 	cl := speedClient(viaTunnel, 30*time.Second)
+	defer cl.CloseIdleConnections() // the workers' connections end with the test
 	ep := endpointsFor(srv)
 	fail := func(err error) {
 		s.finish(func(r *SpeedResult) { r.Phase, r.Error = "error", err.Error() })
@@ -345,6 +346,12 @@ func (s *SpeedTest) run(viaTunnel bool, srv SpeedServer, abort <-chan struct{}) 
 			default:
 			}
 			resp, err := cl.Get(dlURL())
+			if err == nil && resp.StatusCode >= 400 {
+				// An error page is not throughput (and must not be fetched
+				// again in a tight loop).
+				resp.Body.Close()
+				err = fmt.Errorf("HTTP %d", resp.StatusCode)
+			}
 			if err != nil {
 				time.Sleep(200 * time.Millisecond)
 				continue
@@ -368,7 +375,18 @@ func (s *SpeedTest) run(viaTunnel bool, srv SpeedServer, abort <-chan struct{}) 
 	}, func(mbps float64) { s.set(func(r *SpeedResult) { r.DownMbps = mbps }) })
 	s.set(func(r *SpeedResult) { r.DownMbps = down; r.Phase = "upload" })
 
+	// The workers share the upload address: once one sees the modern
+	// endpoint fail, all of them move to the legacy one.
+	var ulMu sync.Mutex
 	ulURL := ep.upload
+	nextUL := func() string { ulMu.Lock(); defer ulMu.Unlock(); return ulURL() }
+	useLegacyUL := func() {
+		if ep.legacyUL != nil {
+			ulMu.Lock()
+			ulURL = ep.legacyUL
+			ulMu.Unlock()
+		}
+	}
 	if aborted(abort) {
 		return
 	}
@@ -381,11 +399,13 @@ func (s *SpeedTest) run(viaTunnel bool, srv SpeedServer, abort <-chan struct{}) 
 			default:
 			}
 			body := &countingReader{r: strings.NewReader(chunk), add: add, stop: stop}
-			resp, err := cl.Post(ulURL(), "application/octet-stream", body)
+			resp, err := cl.Post(nextUL(), "application/octet-stream", body)
+			if err == nil && resp.StatusCode >= 400 {
+				resp.Body.Close()
+				err = fmt.Errorf("HTTP %d", resp.StatusCode)
+			}
 			if err != nil {
-				if ep.legacyUL != nil {
-					ulURL = ep.legacyUL
-				}
+				useLegacyUL()
 				time.Sleep(200 * time.Millisecond)
 				continue
 			}

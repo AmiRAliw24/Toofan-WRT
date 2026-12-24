@@ -1,6 +1,10 @@
 package system
 
-import "testing"
+import (
+	"testing"
+
+	"toofanwrt/internal/env"
+)
 
 func TestPickTemp(t *testing.T) {
 	if c, n := pickTemp([]Temp{{"ath10k_hwmon (phy0)", 47}, {"ath10k_hwmon (phy1)", 51}}); c != 51 || n != "ath10k_hwmon (phy1)" {
@@ -16,8 +20,8 @@ func TestPickTemp(t *testing.T) {
 
 func TestParseTZ(t *testing.T) {
 	for in, want := range map[string]int{"+0330": 210, "-0500": -300, "+0000": 0, "bad": 0, "": 0} {
-		if got := parseTZ(in); got != want {
-			t.Errorf("parseTZ(%q) = %d, want %d", in, got, want)
+		if got := env.ParseTZ(in); got != want {
+			t.Errorf("ParseTZ(%q) = %d, want %d", in, got, want)
 		}
 	}
 }

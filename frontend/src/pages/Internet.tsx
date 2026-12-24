@@ -1,12 +1,16 @@
 import { useEffect, useState } from 'preact/hooks';
-import { Activity, ArrowDown, ArrowUp, CheckCircle2, CircleSlash, Flag, Gauge as GaugeIcon, Globe, History, LineChart as LineIcon, Play, Settings2, Stethoscope, Timer, Waypoints, Wrench, XCircle } from 'lucide-preact';
+import {
+  Activity, CheckCircle2, CircleSlash, Flag, Gauge as GaugeIcon, Globe, History, LineChart as LineIcon, Play, Settings2, Stethoscope, Timer, Waypoints, Wrench, XCircle,
+} from 'lucide-preact';
 import { get, post, usePoll } from '../api';
 import { UplinkCard, WanCard } from './Network';
 import { BalanceCard } from './Balance';
 import { SpeedTest } from './SpeedTest';
 import { onRefresh, overview } from '../app';
 import { L, ago, clock, lang, num, pct } from '../i18n';
-import { Badge, Btn, Card, CardHead, Gauge, LineChart, PageHead, Seg, Skeleton, Tabs, run } from '../ui';
+import { errText } from '../errors';
+import { Badge, Btn, Card, CardHead, LineChart, PageHead, Seg, Skeleton, Tabs, run } from '../ui';
+import { Mark } from '../icons';
 
 interface QualityReport {
   samples: { t: number; ext: number; dom: number }[];
@@ -17,17 +21,6 @@ interface QualityReport {
   avgDom: number;
   lastExt: number;
   lastDom: number;
-}
-
-interface SpeedResult {
-  running: boolean;
-  phase: 'ping' | 'download' | 'upload' | 'done' | 'error' | '';
-  via: string;
-  pingMs: number;
-  downMbps: number;
-  upMbps: number;
-  error?: string;
-  at: number;
 }
 
 function Stat(p: { icon: any; label: string; value: string; tone?: string }) {
@@ -41,7 +34,7 @@ function Stat(p: { icon: any; label: string; value: string; tone?: string }) {
 
 function Quality() {
   const [win, setWin] = useState<'24h' | '7d'>('24h');
-  const { data, reload } = usePoll<QualityReport>(`/quality?window=${win}`, 60000);
+  const { data, error, reload } = usePoll<QualityReport>(`/quality?window=${win}`, 60000);
   useEffect(() => onRefresh(reload), [reload]);
   const tone = (v: number) => (v >= 99 ? 'var(--ok)' : v >= 95 ? 'var(--warn)' : 'var(--danger-strong)');
   return (
@@ -51,7 +44,7 @@ function Quality() {
           sub={L('تأخیر و دسترسی، هر دقیقه توسط خود روتر ثبت می‌شود', 'Latency and reachability, measured every minute by the router itself')}
           action={<Seg value={win} onChange={setWin} items={[{ id: '24h', label: L('۲۴ ساعت', '24 h') }, { id: '7d', label: L('یک هفته', '7 days') }]} />} />
         <div class="card-body">
-          {!data ? <Skeleton h={100} /> : (
+          {!data ? <Skeleton h={100} error={error} retry={reload} /> : (
             <div class="grid g4" style="gap:12px">
               <Stat icon={<Waypoints size={16} />} label={L('پایداری خط', 'Stability')} value={pct(data.stability, 1)} tone={tone(data.stability)} />
               <Stat icon={<Flag size={16} />} label={L('دسترسی داخلی', 'Domestic reach')} value={pct(data.domesticUp, 1)} tone={tone(data.domesticUp)} />
@@ -131,6 +124,23 @@ const fixReason = (r?: string) => ({
   'not-fixable': L('این مورد دست روتر نیست.', 'This is outside the router’s control.'),
 } as Record<string, string>)[r || ''] || L('نتوانستم رفعش کنم.', 'I couldn’t fix it.');
 
+/** IncidentSummary answers "how bad is it" for the last 7 days before the long list. */
+function IncidentSummary({ list }: { list: Incident[] }) {
+  const now = Date.now() / 1000;
+  const from = now - 7 * 86400;
+  const kinds = ['line', 'international', 'tunnel'].map((k) => {
+    const xs = list.filter((x) => x.kind === k && (x.end || now) > from);
+    return { k, n: xs.length, sec: xs.reduce((a, x) => a + (x.end || now) - Math.max(x.start, from), 0) };
+  }).filter((x) => x.n > 0);
+  if (!kinds.length) return null;
+  return (
+    <div class="card-body row wrap" style="gap:8px;padding-bottom:6px">
+      <span class="small muted">{L('۷ روز گذشته:', 'Last 7 days:')}</span>
+      {kinds.map((x) => <Badge key={x.k} tone={x.k === 'line' ? 'danger' : 'warn'}>{incidentLabel(x.k)}: {L(`${num(x.n)} بار، ${dur(x.sec)}`, `${x.n}×, ${dur(x.sec)}`)}</Badge>)}
+    </div>
+  );
+}
+
 const incidentLabel = (k: string) => ({
   line: L('قطعی کامل خط', 'Line outage'),
   international: L('قطعی اینترنت بین‌الملل', 'International outage'),
@@ -149,6 +159,8 @@ function Diagnostics() {
   const [fixing, setFixing] = useState('');
   const [fixed, setFixed] = useState<Record<string, FixResult>>({});
   const inc = usePoll<Incident[]>('/incidents', 0);
+  const [shown, setShown] = useState(15);
+  const [diagErr, setDiagErr] = useState('');
   const fix = async (id: string) => {
     setFixing(id);
     const r = await run(() => post<FixResult>('/diag/fix', { id }));
@@ -164,8 +176,8 @@ function Diagnostics() {
   );
   const runDiag = async () => {
     setBusy(true);
-    const r = await run(() => get<DiagReport>('/diag'));
-    if (r) setRep(r);
+    setDiagErr('');
+    try { setRep(await get<DiagReport>('/diag')); } catch (e: any) { setDiagErr(errText(e.message)); }
     setBusy(false);
   };
   useEffect(() => { runDiag(); }, []);
@@ -190,17 +202,17 @@ function Diagnostics() {
             )}
           </div>
         )}
-        {!rep && <div class="card-body"><Skeleton h={200} /></div>}
+        {!rep && <div class="card-body"><Skeleton h={200} error={diagErr} retry={runDiag} /></div>}
         {rep?.steps.map((s, i) => (
-          <div class="list-item">
+          <div class="list-item step-row" key={s.id}>
             <span class="faint small" style="width:18px">{num(i + 1)}</span>
             {s.status === 'ok' ? <CheckCircle2 size={20} style="color:var(--ok)" /> : s.status === 'fail' ? <XCircle size={20} style="color:var(--danger-strong)" /> : <CircleSlash size={20} class="faint" />}
             <div class="grow" style="min-width:0">
               <div style="font-weight:700">{stepInfo(s.id).t}</div>
-              {s.detail && <div class="tiny faint truncate ltr" style="text-align:start">{s.detail}</div>}
+              {s.detail && <div class="tiny faint ltr step-detail" style="text-align:start">{s.detail}</div>}
               {fixed[s.id] && (fixed[s.id].fixed
-                ? <div class="tiny" style="color:var(--ok);margin-top:3px">✓ {L('رفع شد: ', 'Fixed: ')}{fixAction(fixed[s.id].action)}</div>
-                : <div class="tiny" style="color:var(--danger-strong);margin-top:3px">✗ {L('نتوانستم رفعش کنم. ', 'I couldn’t fix it. ')}{fixReason(fixed[s.id].reason)}</div>)}
+                ? <div class="tiny mark-line" style="color:var(--ok);margin-top:3px"><Mark ok size={14} />{L('رفع شد: ', 'Fixed: ')}{fixAction(fixed[s.id].action)}</div>
+                : <div class="tiny mark-line" style="color:var(--danger-strong);margin-top:3px"><Mark ok={false} size={14} />{L('نتوانستم رفعش کنم. ', 'I couldn’t fix it. ')}{fixReason(fixed[s.id].reason)}</div>)}
             </div>
             {s.status === 'fail' && fixBtn(s)}
             {s.status === 'skip' ? <span class="tiny faint">{L('رد شد', 'skipped')}</span> : s.ms ? <span class="small mono faint">{s.ms} ms</span> : null}
@@ -210,8 +222,10 @@ function Diagnostics() {
       <Card>
         <CardHead icon={<History size={20} />} title={L('تاریخچهٔ مشکلات', 'Problem history')} sub={L('قطعی‌های ۶۰ روز گذشته که روتر ثبت کرده', 'Outages recorded by the router over the last 60 days')} />
         {inc.data && inc.data.length === 0 && <div class="card-body muted">{L('مشکلی ثبت نشده است.', 'No problems recorded.')}</div>}
-        {(inc.data || []).map((x) => (
-          <div class="list-item">
+        {!inc.data && inc.error && <Skeleton error={inc.error} retry={inc.reload} />}
+        {(inc.data || []).length > 0 && <IncidentSummary list={inc.data!} />}
+        {(inc.data || []).slice(0, shown).map((x) => (
+          <div class="list-item" key={x.kind + x.start}>
             <span class={'dot' + (x.end ? ' warn' : ' bad pulse')} />
             <div class="grow">
               <div style="font-weight:700">{incidentLabel(x.kind)}</div>
@@ -220,6 +234,9 @@ function Diagnostics() {
             {x.end ? <Badge>{dur(x.end - x.start)}</Badge> : <Badge tone="danger">{L('ادامه دارد', 'ongoing')}</Badge>}
           </div>
         ))}
+        {(inc.data || []).length > shown && (
+          <div class="card-foot"><Btn sm onClick={() => setShown(shown + 50)}>{L(`نمایش بیشتر (${num(inc.data!.length - shown)} مورد دیگر)`, `Show more (${inc.data!.length - shown} left)`)}</Btn></div>
+        )}
       </Card>
     </div>
   );
@@ -231,7 +248,7 @@ export function Internet() {
   lang.value;
   return (
     <div class="stack">
-      <PageHead title={L('اینترنت', 'Internet')} sub={L('اتصال به اینترنت، سرعت واقعی خط و کیفیت آن در طول زمان', 'Your connection, real line speed and quality over time')} />
+      <PageHead art="internet" title={L('اینترنت', 'Internet')} sub={L('اتصال به اینترنت، سرعت واقعی خط و کیفیت آن در طول زمان', 'Your connection, real line speed and quality over time')} />
       <Tabs value={tab} onChange={setTab} items={[
         { id: 'quality', label: L('کیفیت خط', 'Line quality'), icon: <LineIcon size={17} /> },
         { id: 'speed', label: L('تست سرعت', 'Speed test'), icon: <GaugeIcon size={17} /> },

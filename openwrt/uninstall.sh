@@ -12,8 +12,14 @@ for d in /tmp/dnsmasq.d /tmp/dnsmasq.*.d; do rm -f "$d/toofanwrt.conf"; done
 # a web interface (needs internet).
 if [ ! -x /etc/init.d/uhttpd ]; then
 	echo "reinstalling LuCI..."
-	opkg update >/dev/null 2>&1 && { opkg install luci || opkg install luci-light; } >/dev/null 2>&1 \
-		|| echo "LuCI could not be downloaded; the router is still reachable over SSH. Later run: opkg update && opkg install luci"
+	# OpenWrt 25.12 and newer use apk instead of opkg.
+	if command -v apk >/dev/null 2>&1; then
+		up="apk update"; add="apk add"
+	else
+		up="opkg update"; add="opkg install"
+	fi
+	$up >/dev/null 2>&1 && { $add luci || $add luci-light; } >/dev/null 2>&1 \
+		|| echo "LuCI could not be downloaded; the router is still reachable over SSH. Later run: $up && $add luci"
 fi
 # Give port 80 back to LuCI.
 if [ -x /etc/init.d/uhttpd ]; then

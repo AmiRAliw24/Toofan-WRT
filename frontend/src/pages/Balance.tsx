@@ -2,8 +2,10 @@ import { useEffect, useState } from 'preact/hooks';
 import { Cable, Combine, Info, Plus, Wifi } from 'lucide-preact';
 import { get, post } from '../api';
 import { L, lang, num, rate } from '../i18n';
+import { errText } from '../errors';
 import { Badge, Btn, Card, CardHead, Seg, Setting, Skeleton, Toggle, run } from '../ui';
 import { UplinkCard, type Uplink } from './Network';
+import { Dir } from '../icons';
 
 interface Link {
   name: string; kind: 'cable' | 'wifi'; slot: number; device: string; up: boolean; healthy: boolean;
@@ -30,15 +32,16 @@ function Speed({ bps }: { bps: number }) {
 /** BalanceCard: add several internet links together (speed aggregation). */
 export function BalanceCard() {
   const [d, setD] = useState<BalanceResp | null>(null);
+  const [err, setErr] = useState('');
   const [add, setAdd] = useState(false);
   lang.value;
-  const load = () => get<BalanceResp>('/balance').then(setD).catch(() => {});
+  const load = () => get<BalanceResp>('/balance').then((r) => { setD(r); setErr(''); }).catch((e) => setErr(errText(e.message)));
   useEffect(() => {
     load();
-    const t = setInterval(load, 3000);
+    const t = setInterval(() => { if (!document.hidden) load(); }, 3000);
     return () => clearInterval(t);
   }, []);
-  if (!d) return <Card><Skeleton h={220} /></Card>;
+  if (!d) return <Card><Skeleton h={220} error={err} retry={load} /></Card>;
   const st = d.status;
   const weights = d.settings.weights || {};
   const save = async (p: Partial<BalanceResp['settings']>) => {
@@ -55,7 +58,7 @@ export function BalanceCard() {
     <Card>
       <CardHead icon={<Combine size={20} />} tone="violet" title={L('تجمیع سرعت', 'Speed aggregation')}
         sub={L('چند اینترنت (کابل و تا دو وای‌فای) با هم استفاده می‌شوند و سرعتشان جمع می‌شود', 'Several internet links (cable and up to two Wi-Fi) are used together and their speeds add up')}
-        action={<Toggle on={d.settings.enabled} onChange={(v) => save({ enabled: v })} />} />
+        action={<Toggle label={L('تجمیع سرعت', 'Speed aggregation')} on={d.settings.enabled} onChange={(v) => save({ enabled: v })} />} />
       <div class="card-body stack" style="gap:12px">
         {d.settings.enabled && (
           <Setting title={L('روش تجمیع', 'Aggregation mode')}
@@ -72,7 +75,7 @@ export function BalanceCard() {
           working ? (
             <div class="callout ok small"><Combine size={18} /><div>
               <b>{L(`${num(st.active)} اینترنت با هم کار می‌کنند`, `${st.active} links working together`)}</b>
-              {L('سرعت فعلی کل: ', 'Total right now: ')}<span class="ltr" style="display:inline-block">↓ <Speed bps={st.rxBps} /> · ↑ <Speed bps={st.txBps} /></span>
+              {L('سرعت فعلی کل: ', 'Total right now: ')}<span class="ltr rate-inline"><Dir d="down" /> <Speed bps={st.rxBps} /> · <Dir d="up" /> <Speed bps={st.txBps} /></span>
             </div></div>
           ) : (
             <div class="callout warn small"><Info size={18} /><div>
@@ -89,7 +92,7 @@ export function BalanceCard() {
             const configured = l.kind === 'cable' || d.uplinks.find((u) => u.slot === l.slot)?.configured;
             if (!configured && !l.up) return null;
             return (
-              <div class="list-item" style="padding-inline:0;flex-wrap:wrap;row-gap:6px">
+              <div class="list-item" key={l.name} style="padding-inline:0;flex-wrap:wrap;row-gap:6px">
                 <span class={'dot' + (l.healthy ? '' : l.up ? ' warn' : ' bad')} />
                 {l.kind === 'cable' ? <Cable size={18} class="faint" /> : <Wifi size={18} class="faint" />}
                 <div class="grow" style="min-width:140px">
@@ -100,7 +103,7 @@ export function BalanceCard() {
                       : <>{l.ip && <span class="mono">{l.ip}</span>} · <bdi>{num(l.rttMs)} ms</bdi>{working && l.share > 0 && <> · {L('سهم', 'share')} <bdi>{num(Math.round(l.share * 100))}%</bdi></>}</>}
                   </div>
                 </div>
-                {l.up && <div class="tiny ltr" style="text-align:start;min-width:110px">↓ <Speed bps={l.rxBps} /><br />↑ <Speed bps={l.txBps} /></div>}
+                {l.up && <div class="tiny ltr" style="text-align:start;min-width:110px"><Dir d="down" /> <Speed bps={l.rxBps} /><br /><Dir d="up" /> <Speed bps={l.txBps} /></div>}
                 {d.settings.enabled && l.up && (
                   <select class="input" style="width:auto;padding-block:4px" title={L('وزن: سهم این اینترنت از اتصال‌های جدید', 'Weight: this link’s share of new connections')}
                     value={String(weights[l.name] || 1)}

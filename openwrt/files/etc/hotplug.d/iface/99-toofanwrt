@@ -1,6 +1,6 @@
 #!/bin/sh
 # Re-sync the panel's firewall/DNS when an uplink comes up (new ISP DNS, etc.).
 [ "$ACTION" = ifup ] || exit 0
-case "$INTERFACE" in wan|wwan) ;; *) exit 0 ;; esac
+case "$INTERFACE" in wan|wwan|wwan2) ;; *) exit 0 ;; esac
 /etc/init.d/toofanwrt enabled && /etc/init.d/toofanwrt running && kill -HUP "$(pidof toofanwrt)" 2>/dev/null
 exit 0

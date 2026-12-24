@@ -154,7 +154,6 @@ openwrt/    نصب، حذف، init و hotplug
 ## 🙏 قدردانی
 - 🌍 [Iran-v2ray-rules](https://github.com/chocolate4u/Iran-v2ray-rules) برای فایل‌های جئو
 - 🚀 [Xray-core](https://github.com/XTLS/Xray-core)
-- 🏳️ فونت پرچم‌ها: [Twemoji Country Flags](https://github.com/talkjs/country-flag-emoji-polyfill) (MIT)، طرح‌ها از [Twemoji](https://github.com/twitter/twemoji) (CC-BY 4.0)
 - 🔤 فونت فارسی: Vazirmatn (OFL)
 
 <div align="center">

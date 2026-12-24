@@ -16,7 +16,7 @@ function Res(p: { icon: any; label: string; used: number; total: string; value: 
     <Card class="stat">
       <div class="stat-label">{p.icon}{p.label}</div>
       <div class="stat-value">{pct(p.value)}</div>
-      <div class="stat-sub"><span class="ltr">{p.total}</span></div>
+      <div class="stat-sub"><bdi>{p.total}</bdi></div>
       <Meter value={p.value} color={p.value > 85 ? 'var(--danger-strong)' : undefined} />
     </Card>
   );
@@ -53,19 +53,19 @@ function TempCard({ s }: { s: SystemStats }) {
 }
 
 export function System() {
-  const { data } = usePoll<SysResp>('/system', 3000);
+  const { data, error, reload } = usePoll<SysResp>('/system', 3000);
   const [cur, setCur] = useState('');
   const [pw, setPw] = useState('');
   const [pw2, setPw2] = useState('');
   const [busy, setBusy] = useState(false);
   lang.value;
-  if (!data) return <Skeleton h={400} />;
+  if (!data) return <Card><Skeleton h={400} error={error} retry={reload} /></Card>;
   const s = data.system;
   const memUsed = (1 - s.memAvailKb / Math.max(1, s.memTotalKb)) * 100;
   const diskUsed = (1 - s.diskFreeKb / Math.max(1, s.diskTotalKb)) * 100;
   return (
     <div class="stack">
-      <PageHead title={L('سیستم', 'System')} sub={L('سخت‌افزار، پشتیبان‌گیری و امنیت ورود', 'Hardware, backup and login security')} />
+      <PageHead art="system" title={L('سیستم', 'System')} sub={L('سخت‌افزار، پشتیبان‌گیری و امنیت ورود', 'Hardware, backup and login security')} />
       <div class="grid g4">
         <Res icon={<Cpu size={16} />} label={L('پردازنده', 'CPU')} used={s.cpuPercent} value={s.cpuPercent}
           total={L(`${num(s.cores)} هسته · بار ${num(s.load[0], 2)}`, `${s.cores} cores · load ${s.load[0].toFixed(2)}`)} />

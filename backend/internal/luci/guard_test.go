@@ -3,6 +3,7 @@ package luci
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"testing"
 )
@@ -28,6 +29,9 @@ func TestUhttpdOnOurPorts(t *testing.T) {
 
 // PortHolder parses /proc/net/tcp and maps the socket inode to a process.
 func TestPortHolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs symlinks like /proc")
+	}
 	dir := t.TempDir()
 	procDir = dir
 	defer func() { procDir = "/proc" }()

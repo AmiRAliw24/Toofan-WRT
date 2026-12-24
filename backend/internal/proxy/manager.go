@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"toofanwrt/internal/config"
@@ -29,6 +30,11 @@ const (
 	ModeFallback   = "fallback"   // all servers down, traffic goes direct
 	ModeKillSwitch = "killswitch" // all servers down, traffic blocked
 	ModeSafe       = "safe"       // engine keeps crashing, direct internet
+	// ModeWaiting: the internet itself is down (cable, modem, ISP). Nothing
+	// is restarted or tested until it is back: blaming the servers here
+	// restarted Xray and re-tested every server each minute, which pinned
+	// the router's CPU and then made reconnecting slow.
+	ModeWaiting = "waiting"
 )
 
 type Event struct {
@@ -61,6 +67,12 @@ type Manager struct {
 	ISPDNS        func() []string
 	OnModeChange  func()      // firewall + DNS follow the mode
 	KernelIran    func() bool // Iranian IPs already bypass Xray in nftables
+	// NetUp reports whether the internet works without the tunnel; nil
+	// means always. It must not depend on DNS (that may point into Xray).
+	NetUp func() bool
+	// OnEvent also receives every event (kept on flash across reboots).
+	// It runs with the manager's lock held: it must not call back in.
+	OnEvent func(Event)
 
 	tester Tester
 
@@ -84,12 +96,24 @@ type Manager struct {
 	runningFP   string
 	runningBase string // fingerprint without the proxy outbound
 	runningBin  string // which Xray binary is running
+	ready       bool   // the running Xray has opened its ports
 	ovpn        *ovpnProc
 
 	lastPreferredTry time.Time
 	lastAutoBest     time.Time
 	lastSubUpdate    time.Time
 	lastAllDownTry   time.Time
+	checkNow         atomic.Bool
+	recheckAt        time.Time     // a failed check is repeated once before acting
+	allDownWait      time.Duration // grows while every server stays down
+	lastWaitProbe    time.Time
+	reconnectedID    string                        // server the watchdog last reconnected ...
+	reconnectedAt    time.Time                     // ... and when: see flapWindow
+	shaky            map[string]time.Time          // servers we failed over from, and until when to stay off them
+	probeFn          func() (time.Duration, error) // tests replace the tunnel probe
+	runningMux       bool
+	muxOK            map[string]bool      // servers that answered through Mux
+	muxOff           map[string]time.Time // servers that only work without Mux, and until when
 	kick             chan struct{}
 	restart          chan restartReq
 }
@@ -101,6 +125,7 @@ type restartReq struct {
 
 func (m *Manager) Init() {
 	m.tester.XrayBin, m.tester.CompatBin = m.XrayBin, m.XrayCompatBin
+	DirectResolvers = m.isp
 	if v := DetectXrayVersion(m.XrayBin); v != "" {
 		env.Logf("xray %s", v)
 	}
@@ -117,10 +142,23 @@ func (m *Manager) Mode() string {
 }
 
 // Capturing reports whether LAN traffic should be sent into Xray.
+// While connecting, traffic is only captured once Xray listens (or with the
+// kill switch on): capturing earlier sent every device's connections into a
+// closed port for the many seconds Xray needs to load, so the network looked
+// dead, and the flood of retries then competed with the first tunnel check.
 func (m *Manager) Capturing() bool {
-	switch m.Mode() {
-	case ModeConnecting, ModeConnected, ModeDegraded, ModeKillSwitch:
+	m.mu.Lock()
+	mode, ready := m.mode, m.ready && m.procAlive()
+	m.mu.Unlock()
+	switch mode {
+	case ModeConnected, ModeDegraded, ModeKillSwitch:
 		return true
+	case ModeConnecting:
+		return ready || m.Store.View().Proxy.KillSwitch
+	case ModeWaiting:
+		// Nothing to leak to while the line is down; without the kill switch
+		// devices go direct, so their retries don't pile up inside Xray.
+		return m.Store.View().Proxy.KillSwitch
 	}
 	return false
 }
@@ -137,7 +175,7 @@ func (m *Manager) UseTunnelDNS() bool {
 }
 
 func (m *Manager) Status() Status {
-	cfg := m.Store.Get()
+	cfg := m.Store.View()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st := Status{
@@ -166,10 +204,42 @@ func (m *Manager) Status() Status {
 func (m *Manager) logEvent(kind, format string, a ...any) {
 	msg := fmt.Sprintf(format, a...)
 	env.Logf("proxy: %s", msg)
-	m.events = append(m.events, Event{At: time.Now().Unix(), Kind: kind, Msg: msg})
+	e := Event{At: time.Now().Unix(), Kind: kind, Msg: msg}
+	m.events = append(m.events, e)
+	if m.OnEvent != nil {
+		m.OnEvent(e)
+	}
 	if len(m.events) > 60 {
 		m.events = m.events[len(m.events)-60:]
 	}
+}
+
+// SeedEvents puts events from before the last restart in front of the
+// list, so the panel still shows what happened before a reboot.
+func (m *Manager) SeedEvents(old []Event) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.events = append(append([]Event{}, old...), m.events...)
+	if len(m.events) > 60 {
+		m.events = m.events[len(m.events)-60:]
+	}
+}
+
+// Note adds an event from outside the watchdog (the CPU guard).
+func (m *Manager) Note(kind, format string, a ...any) {
+	m.mu.Lock()
+	m.logEvent(kind, format, a...)
+	m.mu.Unlock()
+}
+
+// EnginePID is the running Xray's process id, 0 when none runs.
+func (m *Manager) EnginePID() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.proc == nil || m.proc.Process == nil || !m.procAlive() {
+		return 0
+	}
+	return m.proc.Process.Pid
 }
 
 func (m *Manager) setMode(mode string) {
@@ -216,7 +286,7 @@ func (m *Manager) Run() {
 }
 
 func (m *Manager) reconcile(configChanged bool) {
-	cfg := m.Store.Get().Proxy
+	cfg := m.Store.View().Proxy
 	if !cfg.Enabled {
 		m.stopProc()
 		m.stopOpenVPN()
@@ -248,11 +318,29 @@ func (m *Manager) reconcile(configChanged bool) {
 	m.mu.Lock()
 	running := m.procAlive()
 	active := m.activeID
-	mode := m.mode
+	mode, modeSince := m.mode, m.since
 	m.mu.Unlock()
 
+	if mode == ModeWaiting {
+		if !m.internetBack(running) {
+			return
+		}
+		m.mu.Lock()
+		m.fails, m.lastErr = 0, ""
+		m.allDownWait = 0
+		m.logEvent("info", "internet is back, checking the tunnel")
+		m.mu.Unlock()
+		m.setMode(ModeConnecting)
+		mode = ModeConnecting
+		if running && active == want && !configChanged {
+			// The engine kept running: one check is enough, no restart.
+			m.healthCheck(cfg)
+			return
+		}
+	}
+
 	if mode == ModeSafe && !configChanged {
-		if time.Since(m.since) < 5*time.Minute {
+		if time.Since(modeSince) < 5*time.Minute {
 			return
 		}
 		m.mu.Lock()
@@ -261,11 +349,22 @@ func (m *Manager) reconcile(configChanged bool) {
 	}
 
 	if mode == ModeFallback || mode == ModeKillSwitch {
-		// Everything was down: retry the whole list every minute.
-		if !configChanged && time.Since(m.lastAllDownTry) < time.Minute {
+		// Everything was down: retry the whole list, waiting longer each
+		// time (1, 2, 4, then every 5 minutes) since each retry tests every
+		// server.
+		wait := m.allDownWait
+		if wait <= 0 {
+			wait = time.Minute
+		}
+		if !configChanged && time.Since(m.lastAllDownTry) < wait {
 			return
 		}
 		m.lastAllDownTry = time.Now()
+		if configChanged {
+			m.allDownWait = time.Minute
+		} else {
+			m.allDownWait = min(2*wait, 5*time.Minute)
+		}
 		m.failover(cfg, "")
 		return
 	}
@@ -294,6 +393,9 @@ func (m *Manager) reconcile(configChanged bool) {
 			m.lastErr = err.Error()
 			m.logEvent("error", "could not start %s: %v", serverName(cfg.Servers, want), err)
 			m.mu.Unlock()
+			if m.waitIfOffline() {
+				return
+			}
 			m.failover(cfg, want)
 			return
 		}
@@ -308,15 +410,25 @@ func (m *Manager) reconcile(configChanged bool) {
 }
 
 func (m *Manager) healthDue(cfg config.Proxy) bool {
+	if m.checkNow.Swap(false) {
+		return true
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.recheckAt.IsZero() && !time.Now().Before(m.recheckAt) {
+		m.recheckAt = time.Time{}
+		return true
+	}
 	if m.mode == ModeConnecting {
 		return true
 	}
-	// Paused means no checks while healthy; a tunnel that already failed
-	// keeps being checked so it can recover or fail over.
+	// Paused means no frequent checks while healthy, but never none: with
+	// no checks at all a dropped line or server went unnoticed, the panel
+	// kept saying "connected", and every app's retries into the dead
+	// tunnel kept Xray at 75% CPU. A tunnel that already failed keeps
+	// being checked so it can recover or fail over.
 	if cfg.HealthPaused && m.mode != ModeDegraded {
-		return false
+		return time.Since(m.checkedAt) >= pausedCheckEvery
 	}
 	iv := time.Duration(cfg.HealthInterval) * time.Second
 	if iv <= 0 {
@@ -325,10 +437,63 @@ func (m *Manager) healthDue(cfg config.Proxy) bool {
 	return time.Since(m.checkedAt) >= iv-time.Second
 }
 
+// recheckAfter is how soon a failed health check is repeated.
+const recheckAfter = 20 * time.Second
+
+// pausedCheckEvery is how often a paused health check still runs.
+const pausedCheckEvery = 2 * time.Minute
+
+// flapWindow: a server that breaks again this soon after a reconnect is not
+// fixed by reconnecting it once more. Every cycle used to cost a minute or
+// more of dead internet while a working server sat unused.
+const flapWindow = 10 * time.Minute
+
+// shakyFor is how long the watchdog does not return by itself to a server
+// it had to leave. One good test is no proof: the server that keeps
+// dropping also answers tests in between.
+const shakyFor = 30 * time.Minute
+
+// isShaky reports whether the watchdog left this server recently.
+func (m *Manager) isShaky(id string) bool {
+	return time.Now().Before(m.shaky[id])
+}
+
+// CheckNow asks the watchdog to test the tunnel on its next tick (the CPU
+// guard calls it when Xray spins without moving traffic).
+func (m *Manager) CheckNow() { m.checkNow.Store(true) }
+
 func (m *Manager) healthCheck(cfg config.Proxy) {
-	d, err := m.probe()
+	m.mu.Lock()
+	tries := 2 // one lost probe on a busy line is not a broken tunnel
+	if m.mode == ModeConnecting {
+		// A fresh tunnel's first requests are the slow ones (handshakes,
+		// Xray still warming up on a small CPU). Failing here restarted Xray
+		// and then tested every server, so connecting took minutes.
+		tries = 3
+	}
+	m.mu.Unlock()
+	untested := m.muxUntested()
+	if untested {
+		tries = 2 // what is left is tried without Mux
+	}
+	d, err := m.probeRetry(tries)
+	if untested {
+		if err == nil {
+			m.mu.Lock()
+			if m.muxOK == nil {
+				m.muxOK = map[string]bool{}
+			}
+			m.muxOK[m.activeID] = true
+			m.mu.Unlock()
+		} else if m.online() {
+			if d2, ok := m.probeWithoutMux(cfg); ok {
+				d, err = d2, nil
+			}
+		}
+	}
 	m.mu.Lock()
 	m.checkedAt = time.Now()
+	m.recheckAt = time.Time{}
 	if err == nil {
 		m.latency = int(d.Milliseconds())
 		recovered := m.fails > 0
@@ -352,32 +517,65 @@ func (m *Manager) healthCheck(cfg config.Proxy) {
 		m.maybeAutoBest(cfg)
 		return
 	}
+	m.mu.Unlock()
+	// A dead line is not a dead server: restarting Xray or testing every
+	// server can't help, and doing it in a loop is what pinned the CPU.
+	if m.waitIfOffline() {
+		return
+	}
+	m.mu.Lock()
 	m.fails++
-	m.latency = -1
 	m.lastErr = err.Error()
 	fails, active := m.fails, m.activeID
+	if fails == 1 {
+		// One failed check is not a broken tunnel: a burst of new
+		// connections (a PC's own VPN switched off, every app reconnecting
+		// at once) can delay the probe past its timeout. Restarting Xray
+		// then cut every connection, the apps reconnected all over again
+		// and the CPU stayed pinned. So nothing changes yet; the check is
+		// repeated shortly and only a second failure acts.
+		m.recheckAt = time.Now().Add(recheckAfter)
+		m.logEvent("warn", "health check failed (1): %v; checking again in %d s", err, int(recheckAfter.Seconds()))
+		m.mu.Unlock()
+		return
+	}
+	m.latency = -1
 	m.logEvent("warn", "health check failed (%d): %v", fails, err)
 	m.mu.Unlock()
 	m.setMode(ModeDegraded)
 
-	if fails == 1 {
-		// First failure: reconnect the same server.
+	others := len(cfg.Servers) > 1
+	flapping := others && m.reconnectedID == active && time.Since(m.reconnectedAt) < flapWindow
+	if fails == 2 && !flapping {
+		// Still failing: reconnect the same server.
+		m.reconnectedID, m.reconnectedAt = active, time.Now()
 		if err := m.start(cfg, active, true); err == nil {
-			if d, err := m.probe(); err == nil {
+			if d, err := m.probeRetry(3); err == nil {
 				m.mu.Lock()
 				m.fails, m.latency, m.lastErr = 0, int(d.Milliseconds()), ""
 				m.logEvent("info", "reconnected to %s", serverName(cfg.Servers, active))
 				m.mu.Unlock()
 				m.setMode(ModeConnected)
+				return
 			}
 		}
-		return
+		if !others {
+			return
+		}
+		// The reconnect did not help: look for a working server now rather
+		// than leaving the network dead until the next check.
+	}
+	if flapping {
+		m.Note("warn", "%s keeps dropping, looking for another server", serverName(cfg.Servers, active))
 	}
 	m.failover(cfg, active)
 }
 
 // failover tests every server and switches to the fastest one that answers.
 func (m *Manager) failover(cfg config.Proxy, exclude string) {
+	if m.waitIfOffline() {
+		return
+	}
 	results := m.TestAll()
 	best := ""
 	bestMs := 1 << 30
@@ -389,7 +587,7 @@ func (m *Manager) failover(cfg config.Proxy, exclude string) {
 	if best == "" && exclude != "" {
 		for _, r := range results {
 			if r.ID == exclude && r.LatencyMs > 0 {
-				best = r.ID
+				best, bestMs = r.ID, r.LatencyMs
 			}
 		}
 	}
@@ -410,12 +608,21 @@ func (m *Manager) failover(cfg config.Proxy, exclude string) {
 		m.setMode(m.downMode(cfg))
 		return
 	}
+	if exclude != "" && best != exclude {
+		if m.shaky == nil {
+			m.shaky = map[string]time.Time{}
+		}
+		m.shaky[exclude] = time.Now().Add(shakyFor)
+	}
 	m.Store.UpdateQuiet(func(c *config.Config) { c.Proxy.ActiveID = best })
 	m.mu.Lock()
 	m.fails, m.latency = 0, bestMs
 	m.logEvent("info", "switched to %s (%d ms)", serverName(cfg.Servers, best), bestMs)
 	m.mu.Unlock()
 	m.setMode(ModeConnected)
+	if m.muxUntested() {
+		m.CheckNow() // the server test ran without Mux
+	}
 }
 
 func (m *Manager) maybeReturnToPreferred(cfg config.Proxy) {
@@ -425,7 +632,7 @@ func (m *Manager) maybeReturnToPreferred(cfg config.Proxy) {
 	if cfg.PreferredID == "" || cfg.PreferredID == active || findServer(cfg.Servers, cfg.PreferredID) == nil {
 		return
 	}
-	if time.Since(m.lastPreferredTry) < 3*time.Minute {
+	if time.Since(m.lastPreferredTry) < 3*time.Minute || m.isShaky(cfg.PreferredID) {
 		return
 	}
 	m.lastPreferredTry = time.Now()
@@ -436,6 +643,9 @@ func (m *Manager) maybeReturnToPreferred(cfg config.Proxy) {
 			m.mu.Lock()
 			m.logEvent("info", "back on preferred server %s", serverName(cfg.Servers, cfg.PreferredID))
 			m.mu.Unlock()
+			if m.muxUntested() {
+				m.CheckNow()
+			}
 		}
 	}
 }
@@ -456,7 +666,7 @@ func (m *Manager) maybeAutoBest(cfg config.Proxy) {
 	}
 	sort.Slice(results, func(i, j int) bool { return results[i].LatencyMs < results[j].LatencyMs })
 	for _, r := range results {
-		if r.LatencyMs <= 0 || r.ID == active {
+		if r.LatencyMs <= 0 || r.ID == active || m.isShaky(r.ID) {
 			continue
 		}
 		// Only move for a clear win, not noise.
@@ -466,6 +676,9 @@ func (m *Manager) maybeAutoBest(cfg config.Proxy) {
 				m.mu.Lock()
 				m.logEvent("info", "faster server %s (%d ms vs %d ms)", serverName(cfg.Servers, r.ID), r.LatencyMs, cur)
 				m.mu.Unlock()
+				if m.muxUntested() {
+					m.CheckNow()
+				}
 			}
 		}
 		break
@@ -480,6 +693,44 @@ func (m *Manager) maybeUpdateSubs(cfg config.Proxy) {
 		return
 	}
 	go m.UpdateSubscriptions("")
+}
+
+// online asks NetUp (nil = assume the internet works).
+func (m *Manager) online() bool {
+	return m.NetUp == nil || m.NetUp()
+}
+
+// waitIfOffline switches to ModeWaiting when the internet itself is down
+// and reports whether it did. The engine is left as it is: once the line
+// is back, the same process usually works at once.
+func (m *Manager) waitIfOffline() bool {
+	if m.online() {
+		return false
+	}
+	m.mu.Lock()
+	if m.mode != ModeWaiting {
+		m.logEvent("warn", "the internet connection is down; waiting for it to come back")
+	}
+	m.fails, m.latency, m.lastErr = 0, -1, "internet is down"
+	m.lastWaitProbe = time.Now()
+	m.mu.Unlock()
+	m.setMode(ModeWaiting)
+	return true
+}
+
+// internetBack reports whether waiting can end. NetUp is cheap (a few
+// direct dials); in case it misjudges a working line, the tunnel itself
+// is also tried now and then.
+func (m *Manager) internetBack(running bool) bool {
+	if m.online() {
+		return true
+	}
+	if !running || time.Since(m.lastWaitProbe) < 30*time.Second {
+		return false
+	}
+	m.lastWaitProbe = time.Now()
+	_, err := m.probe()
+	return err == nil
 }
 
 func (m *Manager) downMode(cfg config.Proxy) string {
@@ -509,7 +760,7 @@ func (m *Manager) TestAll() []TestResult {
 }
 
 func (m *Manager) TestServers(ids []string) []TestResult {
-	cfg := m.Store.Get().Proxy
+	cfg := m.Store.View().Proxy
 	var pending []string
 	for _, s := range cfg.Servers {
 		if (ids == nil || contains(ids, s.ID)) && !IsOpenVPN(s) {
@@ -570,7 +821,7 @@ func (m *Manager) StartTest(ids []string) bool {
 	}
 	if !busy {
 		// Mark them now so the panel's first poll already sees them pending.
-		cfg := m.Store.Get().Proxy
+		cfg := m.Store.View().Proxy
 		for _, s := range cfg.Servers {
 			if (ids == nil || contains(ids, s.ID)) && !IsOpenVPN(s) {
 				m.pending[s.ID] = true
@@ -592,14 +843,48 @@ func (m *Manager) isp() []string {
 	return m.ISPDNS()
 }
 
+func (m *Manager) probeRetry(tries int) (d time.Duration, err error) {
+	for i := 0; i < tries; i++ {
+		if i > 0 {
+			time.Sleep(2 * time.Second)
+		}
+		if d, err = m.probe(); err == nil {
+			return d, nil
+		}
+	}
+	return 0, err
+}
+
 func (m *Manager) probe() (time.Duration, error) {
+	if m.probeFn != nil {
+		return m.probeFn()
+	}
 	if env.Mock {
+		if !m.online() {
+			return 0, errors.New("timeout") // a simulated outage
+		}
 		if rand.Intn(40) == 0 {
 			return 0, errors.New("timeout")
 		}
 		return time.Duration(110+rand.Intn(90)) * time.Millisecond, nil
 	}
-	return ProbeSocks(SocksPort, 10*time.Second)
+	d, err := ProbeSocks(SocksPort, 10*time.Second)
+	if err != nil || m.activeOpenVPN() {
+		return d, err
+	}
+	if err := ProbeDNS(DNSPort, 6*time.Second); err != nil {
+		return 0, err
+	}
+	return d, nil
+}
+
+// activeOpenVPN: OpenVPN servers don't use Xray's DNS inbound.
+func (m *Manager) activeOpenVPN() bool {
+	m.mu.Lock()
+	id := m.activeID
+	m.mu.Unlock()
+	s := findServer(m.Store.View().Proxy.Servers, id)
+	return s != nil && IsOpenVPN(*s)
 }
 
 // start (re)launches Xray for the given server.
@@ -615,25 +900,7 @@ func (m *Manager) start(cfg config.Proxy, id string, force bool) error {
 	} else {
 		m.stopOpenVPN()
 	}
-	full := m.Store.Get()
-	var hosts []string
-	for _, s := range cfg.Servers {
-		hosts = append(hosts, s.Address)
-	}
-	opts := BuildOpts{
-		Server:       *srv,
-		IranMode:     cfg.IranMode,
-		BlockAds:     full.DNS.BlockAds,
-		ISPDNS:       m.isp(),
-		SecureDNS:    SecureDNSFor(full.DNS),
-		IranDNS:      DomesticDNSFor(full.DNS),
-		HaveIran:     geo.HasAsset("iran.dat"),
-		HaveGeoIP:    geo.HasAsset("geoip.dat"),
-		GeoSite:      geo.Downloaded(),
-		BlockMalware: full.DNS.BlockMalware,
-		KernelIran:   m.KernelIran != nil && m.KernelIran(),
-		AllHosts:     hosts,
-	}
+	opts := m.lastOpts(*srv)
 	data, baseFP, err := BuildConfig(opts)
 	if err != nil {
 		return err
@@ -644,7 +911,9 @@ func (m *Manager) start(cfg config.Proxy, id string, force bool) error {
 	alive := m.procAlive()
 	sameBin := m.runningBin == bin
 	same := !force && alive && sameBin && m.activeID == id && m.runningFP == fp
-	swappable := !force && alive && sameBin && m.runningBase == baseFP && m.activeID != id
+	swappable := !force && alive && sameBin && m.runningBase == baseFP
+	sameServer := m.activeID == id
+	muxChanged := m.runningMux != opts.Mux
 	m.mu.Unlock()
 	if same {
 		return nil
@@ -652,11 +921,16 @@ func (m *Manager) start(cfg config.Proxy, id string, force bool) error {
 	// Only the server changed: swap it inside the running Xray (milliseconds)
 	// instead of restarting it and reloading every rule file (seconds).
 	if swappable {
-		if err := m.swapOutbound(*srv); err == nil {
+		if err := m.swapOutbound(*srv, opts.Mux); err == nil {
 			m.mu.Lock()
-			m.runningFP, m.activeID = fp, id
-			m.logEvent("info", "switched live to %s", srv.Name)
+			m.runningFP, m.activeID, m.runningMux = fp, id, opts.Mux
+			if !sameServer {
+				m.logEvent("info", "switched live to %s", srv.Name)
+			}
 			m.mu.Unlock()
+			if muxChanged && m.OnModeChange != nil {
+				m.OnModeChange() // the firewall's connection limit follows
+			}
 			return nil
 		} else {
 			env.Logf("proxy: live swap failed (%v), restarting", err)
@@ -664,7 +938,7 @@ func (m *Manager) start(cfg config.Proxy, id string, force bool) error {
 	}
 	m.stopProc()
 	m.mu.Lock()
-	m.runningFP, m.runningBase, m.activeID, m.runningBin = fp, baseFP, id, bin
+	m.runningFP, m.runningBase, m.activeID, m.runningBin, m.runningMux = fp, baseFP, id, bin, opts.Mux
 	m.mu.Unlock()
 	if env.Mock {
 		m.mu.Lock()
@@ -680,12 +954,14 @@ func (m *Manager) start(cfg config.Proxy, id string, force bool) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, bin, "run", "-c", path)
 	cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+geo.AssetDir())
+	limitEngine(cmd)
 	tail := &tailBuffer{max: 16384}
 	cmd.Stdout, cmd.Stderr = tail, tail
 	if err := cmd.Start(); err != nil {
 		cancel()
 		return err
 	}
+	lowerPriority(cmd.Process.Pid)
 	exited := make(chan struct{})
 	go func() { cmd.Wait(); close(exited) }()
 	m.mu.Lock()
@@ -703,6 +979,9 @@ func (m *Manager) start(cfg config.Proxy, id string, force bool) error {
 		}
 		if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", SocksPort), 200*time.Millisecond); err == nil {
 			c.Close()
+			m.mu.Lock()
+			m.ready = true
+			m.mu.Unlock()
 			if m.OnModeChange != nil {
 				m.OnModeChange()
 			}
@@ -716,13 +995,16 @@ func (m *Manager) start(cfg config.Proxy, id string, force bool) error {
 }
 
 // swapOutbound replaces the "proxy" outbound of the running Xray via its API.
-func (m *Manager) swapOutbound(srv config.Server) error {
+func (m *Manager) swapOutbound(srv config.Server, mux bool) error {
 	if env.Mock {
 		return nil
 	}
 	ob, err := ProxyOutbound(srv)
 	if err != nil {
 		return err
+	}
+	if mux {
+		addMux(ob)
 	}
 	b, _ := json.Marshal(map[string]any{"outbounds": []any{ob}})
 	path := filepath.Join(env.DataDir, "outbound.json")
@@ -745,7 +1027,7 @@ func (m *Manager) swapOutbound(srv config.Server) error {
 }
 
 func (m *Manager) lastOpts(srv config.Server) BuildOpts {
-	cfg := m.Store.Get()
+	cfg := m.Store.View()
 	var hosts []string
 	for _, s := range cfg.Proxy.Servers {
 		hosts = append(hosts, s.Address)
@@ -753,7 +1035,8 @@ func (m *Manager) lastOpts(srv config.Server) BuildOpts {
 	return BuildOpts{Server: srv, IranMode: cfg.Proxy.IranMode, BlockAds: cfg.DNS.BlockAds, ISPDNS: m.isp(),
 		SecureDNS: SecureDNSFor(cfg.DNS), IranDNS: DomesticDNSFor(cfg.DNS), HaveIran: geo.HasAsset("iran.dat"), HaveGeoIP: geo.HasAsset("geoip.dat"),
 		GeoSite: geo.Downloaded(), BlockMalware: cfg.DNS.BlockMalware,
-		KernelIran: m.KernelIran != nil && m.KernelIran(), AllHosts: hosts}
+		KernelIran: m.KernelIran != nil && m.KernelIran(), AllHosts: hosts,
+		NoQUIC: !cfg.Proxy.AllowQUIC, Mux: m.useMux(srv)}
 }
 
 func (m *Manager) procAlive() bool {
@@ -771,7 +1054,7 @@ func (m *Manager) procAlive() bool {
 func (m *Manager) stopProc() {
 	m.mu.Lock()
 	cancel, exited := m.cancel, m.exited
-	m.proc, m.cancel, m.exited = nil, nil, nil
+	m.proc, m.cancel, m.exited, m.ready = nil, nil, nil, false
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -867,7 +1150,7 @@ func (m *Manager) restartNow() error {
 	m.mu.Lock()
 	m.tester.XrayBin = m.XrayBin
 	m.mu.Unlock()
-	cfg := m.Store.Get().Proxy
+	cfg := m.Store.View().Proxy
 	if !cfg.Enabled {
 		return nil
 	}

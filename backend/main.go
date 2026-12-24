@@ -92,7 +92,12 @@ func main() {
 	for _, a := range addrs {
 		go func(a string) {
 			for {
-				err := http.ListenAndServe(strings.TrimSpace(a), h)
+				// No WriteTimeout: the live event stream stays open. Header
+				// and idle limits keep stuck or half-open clients (phones
+				// that sleep mid-request) from holding sockets for ever.
+				srv := &http.Server{Addr: strings.TrimSpace(a), Handler: h,
+					ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
+				err := srv.ListenAndServe()
 				log.Printf("listen %s: %v (retrying)", a, err)
 				if errors.Is(err, syscall.EADDRINUSE) {
 					_, port, _ := net.SplitHostPort(strings.TrimSpace(a))

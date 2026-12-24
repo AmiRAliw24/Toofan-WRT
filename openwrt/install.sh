@@ -89,7 +89,12 @@ fi
 # /usr/bin/xray stays as the fallback. Two bundled engines: the newest one,
 # and 26.3.27 for servers newer releases refuse (VLESS/Trojan without TLS).
 install_xray() { # <bundled file> <name>: prints the installed path on success
-	[ -f "$1" ] || return 1
+	if [ ! -f "$1" ]; then
+		# A light update carries no engine: keep the installed one.
+		"/usr/libexec/toofanwrt/$2" version >/dev/null 2>&1 || return 1
+		echo "/usr/libexec/toofanwrt/$2"
+		return 0
+	fi
 	mkdir -p /usr/libexec/toofanwrt
 	cp "$1" "/usr/libexec/toofanwrt/$2.new" && chmod 755 "/usr/libexec/toofanwrt/$2.new"
 	if "/usr/libexec/toofanwrt/$2.new" version >/dev/null 2>&1; then
