@@ -100,7 +100,7 @@ export function RouterArt(p: { wan: boolean; wifi?: boolean; vpn: 'on' | 'busy' 
       </g>
       <circle class="rt-tip" cx="25" cy="23" r="3.6" /><circle class="rt-tip" cx="135" cy="23" r="3.6" /><circle class="rt-tip" cx="80" cy="35" r="3.6" />
       <rect class="rt-foot" x="34" y="100" width="18" height="7" rx="3" /><rect class="rt-foot" x="108" y="100" width="18" height="7" rx="3" />
-      <rect class="rt-body" x="14" y="64" width="132" height="39" rx="12" />
+      <rect class="rt-body" data-n="case" x="14" y="64" width="132" height="39" rx="12" />
       <path class="rt-shine" d="M26 65.500h108" />
       <g class="rt-vents"><path d="M106 78h26M106 84h26M106 90h18" /></g>
       <circle class="led on" cx="32" cy="84" r="4" />
@@ -170,16 +170,21 @@ export function NetMap({ o }: { o: Overview }) {
       // A 4K layout is zoomed: rects are in screen pixels, the canvas isn't.
       const z = base.width / Math.max(1, canvas.clientWidth);
       const rect = new Map<string, { x0: number; y0: number; x1: number; y1: number }>();
-      el.querySelectorAll<HTMLElement>('[data-n]').forEach((n) => {
+      el.querySelectorAll<HTMLElement | SVGElement>('[data-n]').forEach((n) => {
         const r = n.getBoundingClientRect();
         rect.set(n.dataset.n!, { x0: (r.left - base.left) / z, y0: (r.top - base.top) / z, x1: (r.right - base.left) / z, y1: (r.bottom - base.top) / z });
       });
       // On a phone the map is a tree: the operator above the router.
       const R = rect.get('router'), I = rect.get('isp');
       const tree = !!R && !!I && I.y1 <= R.y0;
+      // Side by side, cables plug into the case itself (and end just behind
+      // its edge): nothing is painted behind the router to hide loose ends.
+      const K = rect.get('case');
+      const port = K && { x0: K.x0 + 8, x1: K.x1 - 8, y0: K.y0, y1: K.y1 };
+      const end = (n: string) => (n === 'router' && !tree && port) || rect.get(n);
       curves = new Map();
       for (const w of wires.current) {
-        const A = rect.get(w.a), B = rect.get(w.b);
+        const A = end(w.a), B = end(w.b);
         if (!A || !B) continue;
         const cx = (r: typeof A) => (r.x0 + r.x1) / 2, cy = (r: typeof A) => (r.y0 + r.y1) / 2;
         let p: P, q: P, c: Curve;
@@ -298,7 +303,7 @@ export function NetMap({ o }: { o: Overview }) {
       </div>
       <div class="nm-router" data-n="router">
         <RouterArt wan={up} vpn={connected ? 'on' : ['connecting', 'degraded', 'waiting'].includes(o.proxy.mode) ? 'busy' : 'off'} blink={blink} />
-        <div class="nm-t truncate">{o.system.model || L('روتر', 'Router')}</div>
+        <div class="nm-t" dir="auto">{o.system.model || L('روتر', 'Router')}</div>
         <div class="nm-s">{L(`${num(o.devices.online)} دستگاه وصل`, `${o.devices.online} devices online`)}</div>
       </div>
       <Node id="isp" cls="nm-isp" icon={<ServerIcon size={18} />} title={isp} state={up ? 'ok' : 'bad'}

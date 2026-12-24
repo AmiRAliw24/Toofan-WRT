@@ -108,11 +108,11 @@ a.nm-node:hover { text-decoration: none; border-color: var(--primary); transform
 .nm-exit { display: inline-flex; align-items: center; gap: 6px; }
 .nm-dev { padding: 6px 10px; }
 .nm-dev .nm-ic { width: 28px; height: 28px; border-radius: 9px; }
-.nm-router { position: relative; text-align: center; padding: 6px 4px 8px; border-radius: 18px; background: var(--bg-sunken); }
+.nm-router { position: relative; text-align: center; padding: 6px 4px 8px; }
 .nm-none { padding: 14px; text-align: center; }
 
 /* ---- the router and its lights ---- */
-.rt { display: block; width: 148px; height: auto; margin: 0 auto 4px; }
+.rt { display: block; width: 148px; height: auto; margin: 0 auto 4px; overflow: visible; }
 .rt-body { fill: color-mix(in srgb, var(--primary) 20%, var(--bg-elev)); stroke: var(--primary); stroke-width: 2.4; }
 .rt-foot { fill: var(--primary); opacity: 0.55; }
 .rt-shine { stroke: color-mix(in srgb, #fff 55%, var(--primary)); stroke-width: 1.6; stroke-linecap: round; opacity: 0.55; }
@@ -144,8 +144,9 @@ a.nm-node:hover { text-decoration: none; border-color: var(--primary); transform
 [dir='rtl'] .pk.out { background: linear-gradient(270deg, transparent, var(--up)); animation-direction: reverse; }
 [dir='rtl'] .pk.in { background: linear-gradient(90deg, transparent, var(--down)); animation-direction: normal; }
 @keyframes pk { 0% { transform: translateX(-18px); opacity: 0; } 10%, 90% { opacity: 1; } 100% { transform: translateX(100cqw); opacity: 0; } }
-.pipe-mid { position: absolute; inset: 0; margin: auto; width: 30px; height: 26px; border-radius: 10px; display: grid; place-items: center; background: var(--bg-elev); color: var(--ok); }
-.pipe.busy .pipe-mid { color: var(--warn); } .pipe.off .pipe-mid { color: var(--text-3); } .pipe.bad .pipe-mid { color: var(--danger-strong); }
+.pipe-mid { position: absolute; inset: 0; margin: auto; width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; color: var(--pc); --pc: var(--ok);
+  background: color-mix(in srgb, var(--pc) 24%, var(--bg-sunken)); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--pc) 55%, transparent); }
+.pipe.busy .pipe-mid { --pc: var(--warn); } .pipe.off .pipe-mid { --pc: var(--text-3); } .pipe.bad .pipe-mid { --pc: var(--danger-strong); }
 
 .tunnel { display: flex; align-items: center; gap: 12px; padding: 0 24px 22px; }
 .tunnel-end { display: flex; align-items: center; gap: 9px; min-width: 0; max-width: 34%; font-weight: 700; font-size: 13px; }
@@ -167,8 +168,8 @@ a.nm-node:hover { text-decoration: none; border-color: var(--primary); transform
 
 /* ---- charts: light at the leading edge ---- */
 .spark-wait { position: absolute; inset: 0; display: grid; place-items: center; font-size: 12px; color: var(--text-3); }
-.spark-wait::before { content: ''; position: absolute; inset: 50% 0 auto; height: 2px; background: linear-gradient(90deg, transparent, var(--down), transparent); animation: boot 1.8s var(--ease) infinite; opacity: 0.6; }
-.spark-wait span { position: relative; background: var(--bg-sunken); padding: 0 10px; }
+.spark-wait::before { content: ''; position: absolute; inset: calc(50% + 16px) 0 auto; height: 2px; background: linear-gradient(90deg, transparent, var(--down), transparent); animation: boot 1.8s var(--ease) infinite; opacity: 0.6; }
+.spark-wait span { position: relative; }
 
 /* ---- login: a network behind the door ---- */
 .net-field { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; pointer-events: none; }

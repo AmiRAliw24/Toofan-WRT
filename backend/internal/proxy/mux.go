@@ -1,10 +1,14 @@
 package proxy
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"toofanwrt/internal/config"
+	"toofanwrt/internal/env"
 )
 
 /*
@@ -21,9 +25,11 @@ import (
 const (
 	muxStreams    = 8
 	muxUDPStreams = 16
-	// muxRetry is how long a server that failed with Mux runs without it
-	// before Mux is tried again (one bad moment must not disable it for good).
+	// muxRetry is how long a server that failed with Mux is started without
+	// it (one bad moment must not disable it for good).
 	muxRetry = 6 * time.Hour
+	// muxProvenRetry is the same for a server that has worked with Mux before.
+	muxProvenRetry = 10 * time.Minute
 )
 
 // canMux reports whether a server's protocol and transport can share
@@ -94,18 +100,44 @@ func (m *Manager) muxUntested() bool {
 }
 
 // probeWithoutMux handles servers that don't understand Mux: if the tunnel
-// answers without it, the server stays that way for muxRetry. Otherwise the
-// fault is elsewhere and Mux is used again at the next start.
+// answers without it, and again does not with it, the server stays that way
+// for a while. Otherwise the fault is elsewhere and Mux stays on.
+//
+// The second look matters: right after a start the first probes can fail for
+// any reason, and by the time Mux was off the line had come up. That one
+// coincidence left a router doing a handshake per connection for hours, its
+// CPU full and most connections failing.
 func (m *Manager) probeWithoutMux(cfg config.Proxy) (time.Duration, bool) {
 	m.mu.Lock()
 	id := m.activeID
-	if m.muxOff == nil {
-		m.muxOff = map[string]time.Time{}
-	}
-	m.muxOff[id] = time.Now().Add(muxRetry)
 	m.mu.Unlock()
-	if err := m.start(cfg, id, false); err == nil {
-		if d, err := m.probeRetry(2); err == nil {
+	try := func(mux bool) (time.Duration, bool) {
+		m.mu.Lock()
+		if m.muxOff == nil {
+			m.muxOff = map[string]time.Time{}
+		}
+		if mux {
+			delete(m.muxOff, id)
+		} else {
+			wait := muxRetry
+			if m.muxProven[id] {
+				wait = muxProvenRetry
+			}
+			m.muxOff[id] = time.Now().Add(wait)
+		}
+		m.mu.Unlock()
+		if err := m.start(cfg, id, false); err != nil {
+			return 0, false
+		}
+		d, err := m.probeRetry(2)
+		return d, err == nil
+	}
+	if _, ok := try(false); ok {
+		if d, ok := try(true); ok {
+			m.muxAnswered(id)
+			return d, true
+		}
+		if d, ok := try(false); ok {
 			m.Note("info", "%s does not support Mux, running without it", serverName(cfg.Servers, id))
 			return d, true
 		}
@@ -114,4 +146,47 @@ func (m *Manager) probeWithoutMux(cfg config.Proxy) (time.Duration, bool) {
 	delete(m.muxOff, id)
 	m.mu.Unlock()
 	return 0, false
+}
+
+// muxAnswered records that a server answered through Mux. The proof is kept
+// in a file, so it outlives a panel update.
+func (m *Manager) muxAnswered(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.muxOK == nil {
+		m.muxOK = map[string]bool{}
+	}
+	m.muxOK[id] = true
+	if m.muxProven[id] {
+		return
+	}
+	if m.muxProven == nil {
+		m.muxProven = map[string]bool{}
+	}
+	m.muxProven[id] = true
+	if b, err := json.Marshal(m.muxProven); err == nil {
+		os.MkdirAll(env.DataDir, 0o700)
+		os.WriteFile(muxProvenFile(), b, 0o600)
+	}
+}
+
+func muxProvenFile() string { return filepath.Join(env.DataDir, "mux-ok.json") }
+
+func (m *Manager) loadMuxProven() {
+	if b, err := os.ReadFile(muxProvenFile()); err == nil {
+		json.Unmarshal(b, &m.muxProven)
+	}
+}
+
+// maybeMuxAgain gives Mux back to a server that is known to support it and
+// lost it to a bad moment. Others are only asked again at the next start: for
+// them every try is a short interruption for nothing.
+func (m *Manager) maybeMuxAgain(cfg config.Proxy) {
+	m.mu.Lock()
+	id := m.activeID
+	due := !m.runningMux && m.muxProven[id] && !m.muxOff[id].IsZero() && time.Now().After(m.muxOff[id])
+	m.mu.Unlock()
+	if due && m.start(cfg, id, false) == nil {
+		m.CheckNow()
+	}
 }

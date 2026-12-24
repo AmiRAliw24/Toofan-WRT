@@ -88,3 +88,40 @@ func TestBuildConfigMux(t *testing.T) {
 		}
 	}
 }
+
+// One bad moment right after the start is no proof against Mux: it used to
+// leave the server without it, and the router's CPU full.
+func TestSlowStartKeepsMux(t *testing.T) {
+	n := 0
+	m := muxManager(t, func(bool) bool { n++; return n > 2 })
+	m.reconcile(true)
+	if m.Mode() != ModeConnected || !m.runningMux || m.muxUntested() || len(m.muxOff) != 0 {
+		t.Fatalf("mode %s mux %v off %v", m.Mode(), m.runningMux, m.muxOff)
+	}
+}
+
+// A server that has worked with Mux gets it back by itself, also when the
+// proof is from before a panel restart.
+func TestProvenServerGetsMuxBack(t *testing.T) {
+	works := true
+	m := muxManager(t, func(mux bool) bool { return !mux || works })
+	m.reconcile(true)
+	m.muxOK, m.muxProven = nil, nil // a restart
+	m.loadMuxProven()
+	id := m.activeID
+	if !m.muxProven[id] {
+		t.Fatal("the proof did not outlive the restart")
+	}
+	works = false
+	m.healthCheck(m.Store.View().Proxy)
+	if m.runningMux || time.Until(m.muxOff[id]) > muxProvenRetry {
+		t.Fatalf("mux %v, off for %v", m.runningMux, time.Until(m.muxOff[id]))
+	}
+	works = true
+	m.muxOff[id] = time.Now().Add(-time.Second)
+	m.healthCheck(m.Store.View().Proxy) // gives it back
+	m.healthCheck(m.Store.View().Proxy) // and proves it
+	if !m.runningMux || m.muxUntested() {
+		t.Fatalf("mux %v untested %v", m.runningMux, m.muxUntested())
+	}
+}

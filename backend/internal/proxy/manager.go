@@ -113,6 +113,7 @@ type Manager struct {
 	probeFn          func() (time.Duration, error) // tests replace the tunnel probe
 	runningMux       bool
 	muxOK            map[string]bool      // servers that answered through Mux
+	muxProven        map[string]bool      // the same, from earlier runs too
 	muxOff           map[string]time.Time // servers that only work without Mux, and until when
 	kick             chan struct{}
 	restart          chan restartReq
@@ -133,6 +134,7 @@ func (m *Manager) Init() {
 	m.kick = make(chan struct{}, 1)
 	m.restart = make(chan restartReq)
 	m.pending = map[string]bool{}
+	m.loadMuxProven()
 }
 
 func (m *Manager) Mode() string {
@@ -479,12 +481,7 @@ func (m *Manager) healthCheck(cfg config.Proxy) {
 	d, err := m.probeRetry(tries)
 	if untested {
 		if err == nil {
-			m.mu.Lock()
-			if m.muxOK == nil {
-				m.muxOK = map[string]bool{}
-			}
-			m.muxOK[m.activeID] = true
-			m.mu.Unlock()
+			m.muxAnswered(m.activeID)
 		} else if m.online() {
 			if d2, ok := m.probeWithoutMux(cfg); ok {
 				d, err = d2, nil
@@ -513,6 +510,7 @@ func (m *Manager) healthCheck(cfg config.Proxy) {
 			}
 		})
 		m.setMode(ModeConnected)
+		m.maybeMuxAgain(cfg)
 		m.maybeReturnToPreferred(cfg)
 		m.maybeAutoBest(cfg)
 		return
